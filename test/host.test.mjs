@@ -1,0 +1,873 @@
+/**
+ * Headless test for dsh-ding's host half.
+ *
+ * The host half exists for one reason: a renderer cannot raise the Desktop
+ * window. These tests pin the contract the client relies on — the route is
+ * mounted additively, it answers only POST, and it reports what actually
+ * happened instead of throwing — plus the two bugs that shipped in the first
+ * draft of this file:
+ *
+ *   1. `koffi.func()` RETURNS the callable; it does not attach it to the
+ *      library object. Discarding the return value left `user32.EnumWindows`
+ *      undefined and every focus attempt failed as "enumeration-failed".
+ *   2. A window handle returned as a BigInt never equals `null`, so "no window"
+ *      comparisons silently reported a match.
+ *   3. A tray-hidden window revealed with raw `ShowWindow(SW_SHOW)` became a
+ *      visible but frozen HWND: Electron's renderer stayed hidden until the
+ *      tray icon called `window.show()`. The host must wake the shell through
+ *      the single-instance path before falling back to Win32.
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+
+import * as host from '../lib/index.js'
+
+/* Keep the suite out of the user's real ~/.dsh/logs/dsh-ding file. The debug
+ * route and the focus test exercise the real logging path, and without this
+ * redirect every test run appends its own events to the diagnostic log the
+ * user is reading while chasing a notification bug. */
+process.env.DSH_DING_LOG_DIR = path.resolve(os.tmpdir(), 'dsh-ding-host-test')
+host.__internals.resetDebugStateForTests()
+
+/* ── the route ───────────────────────────────────────────────────────── */
+
+/** Build the fake host context `apply()` expects and return the routes it mounted. */
+function mountHost({ provideWebServer = true, connection } = {}) {
+  const registered = []
+  const webServer = {
+    register(route) {
+      registered.push(route)
+      return () => {}
+    },
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') return webServer
+      if (name === 'connection') return connection
+      return undefined
+    },
+    inject(names, cb) {
+      if (!provideWebServer) return
+      if (!names.includes('webServer')) return
+      cb({
+        webServer,
+        effect(fn) {
+          fn()
+        },
+      })
+    },
+  }
+  host.apply(ctx)
+  return registered
+}
+
+/** Drive one route handler through a real HTTP exchange. */
+async function callRoute(route, method, bodyText) {
+  const server = http.createServer((req, res) => route.handler(req, res))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    return await new Promise((resolve, reject) => {
+      const headers = bodyText !== undefined ? { 'content-type': 'application/json' } : undefined
+      const req = http.request({ host: '127.0.0.1', port, path: route.path, method, headers }, (res) => {
+        let body = ''
+        res.on('data', (chunk) => (body += chunk))
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
+      })
+      req.on('error', reject)
+      if (bodyText !== undefined) req.write(bodyText)
+      req.end()
+    })
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+}
+
+test('the host half exports a Cordis function plugin', () => {
+  assert.equal(typeof host.apply, 'function')
+  assert.equal(host.name, 'ding')
+  assert.deepEqual(host.inject, [], 'no service is required, or the fiber would pend forever')
+  assert.equal(host.FOCUS_PATH, '/dsh-ding/focus')
+  assert.equal(host.SOUND_PATH, '/dsh-ding/sound')
+})
+
+test('apply() mounts the focus, sound, debug, notification and dismissal routes without replacing anything', () => {
+  const routes = mountHost()
+  assert.equal(routes.length, 5)
+  const focus = routes.find((r) => r.path === '/dsh-ding/focus')
+  const sound = routes.find((r) => r.path === '/dsh-ding/sound')
+  const debug = routes.find((r) => r.path === '/dsh-ding/debug')
+  const notify = routes.find((r) => r.path === '/dsh-ding/notify')
+  const dismiss = routes.find((r) => r.path === '/dsh-ding/dismiss')
+  assert.ok(focus, 'focus route must be mounted')
+  assert.ok(sound, 'sound route must be mounted')
+  assert.ok(debug, 'debug route must be mounted')
+  assert.ok(notify, 'native notification route must be mounted')
+  assert.ok(dismiss, 'native notification dismissal route must be mounted')
+  for (const route of [focus, sound, debug, notify, dismiss]) {
+    assert.equal(route.kind, 'exact', 'an exact route can never shadow a prefix owner')
+    assert.equal(typeof route.handler, 'function')
+  }
+})
+
+test('apply() survives a composition with no web server', () => {
+  assert.doesNotThrow(() => mountHost({ provideWebServer: false }))
+})
+
+/** Build a notify route whose host toast driver is a test double. */
+function notifyRoute(showToast) {
+  return {
+    path: '/dsh-ding/notify',
+    handler: (request, response) => host.__internals.handleNotify(() => null, request, response, { showToast }),
+  }
+}
+
+test('the notify route asks the host for a native reminder and reports its outcome', async () => {
+  const shown = []
+  const route = notifyRoute(async (payload) => {
+    shown.push(payload)
+    return { shown: true, reason: 'shown' }
+  })
+  const response = await callRoute(
+    route,
+    'POST',
+    JSON.stringify({
+      title: 'DSH · [草稿][新增需求]',
+      body: '等你回答 — 任务停在这里，等你输入',
+      action: '打开会话',
+      sessionId: 's1',
+      tag: 'dsh-ding:abc-1',
+      lifetimeMs: 8000,
+    }),
+  )
+  assert.equal(response.status, 200)
+  const parsed = JSON.parse(response.body)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.shown, true)
+  assert.equal(parsed.tag, 'dsh-ding:abc-1')
+  assert.equal(parsed.lifetimeMs, 8000, 'the host reports the dwell it actually honours')
+  assert.deepEqual(shown, [{
+    title: 'DSH · [草稿][新增需求]',
+    body: '等你回答 — 任务停在这里，等你输入',
+    action: '打开会话',
+    sessionId: 's1',
+    tag: 'dsh-ding:abc-1',
+    lifetimeMs: 8000,
+  }])
+})
+
+test('the notify route rejects malformed payloads and reports a host failure', async () => {
+  const route = notifyRoute(async () => ({ shown: false, reason: 'powershell-failed' }))
+  const missing = await callRoute(route, 'POST', JSON.stringify({ title: 'x' }))
+  assert.equal(missing.status, 400)
+  assert.equal(JSON.parse(missing.body).reason, 'invalid-notification')
+
+  const noTag = await callRoute(route, 'POST', JSON.stringify({ title: 'x', body: 'y', sessionId: 's1' }))
+  assert.equal(noTag.status, 200, 'a page from an older bundle still gets its reminder')
+  assert.match(JSON.parse(noTag.body).tag, /^dsh-ding:auto-/, 'the host mints a tag so it can retract that card itself')
+
+  const badTag = await callRoute(
+    route,
+    'POST',
+    JSON.stringify({ title: 'x', body: 'y', sessionId: 's1', tag: "x'; calc" }),
+  )
+  assert.equal(badTag.status, 400)
+  assert.equal(JSON.parse(badTag.body).reason, 'invalid-tag', 'a tag is never interpolated unvalidated into a script')
+
+  const badLifetime = await callRoute(
+    route,
+    'POST',
+    JSON.stringify({ title: 'x', body: 'y', sessionId: 's1', tag: 'dsh-ding:a-1', lifetimeMs: 'soon' }),
+  )
+  assert.equal(badLifetime.status, 400)
+  assert.equal(JSON.parse(badLifetime.body).reason, 'invalid-lifetime')
+
+  const failed = await callRoute(
+    route,
+    'POST',
+    JSON.stringify({ title: 'x', body: 'y', sessionId: 's1', tag: 'dsh-ding:a-1' }),
+  )
+  assert.equal(failed.status, 200)
+  assert.equal(JSON.parse(failed.body).shown, false)
+  assert.equal(JSON.parse(failed.body).reason, 'powershell-failed')
+})
+
+test('a toast tag that could break out of the generated script is refused', () => {
+  const hostile = "x'; Remove-Item -Recurse C:\\ ; '"
+  assert.equal(host.__internals.normalizeToastTag(hostile), null)
+  assert.equal(host.__internals.normalizeToastTag('dsh-ding:abc-1'), 'dsh-ding:abc-1')
+  assert.equal(host.__internals.normalizeToastTag(''), null)
+  assert.equal(host.__internals.normalizeToastTag('a'.repeat(65)), null, 'the platform caps tags at 64 characters')
+})
+
+test('the generated removal script retracts exactly one tagged card', () => {
+  const source = host.__internals.buildWindowsToastRemoveScript('dsh-ding:abc-1')
+  assert.match(source, /History\.Remove\('dsh-ding:abc-1', 'dsh-ding', 'electron\.app\./)
+  assert.match(source, /ContentType=WindowsRuntime/)
+})
+
+test('the generated show script gives the card its tag and group', () => {
+  const source = host.__internals.buildWindowsToastScript('<toast/>', 'dsh-ding:abc-1')
+  assert.match(source, /\$toast.Tag = 'dsh-ding:abc-1'/)
+  assert.match(source, /\$toast.Group = 'dsh-ding'/)
+})
+
+test('a requested dwell time is clamped into what the host can honour', () => {
+  const normalize = host.__internals.normalizeToastLifetime
+  assert.equal(normalize(0), 0, 'zero means "keep it until the client retracts it"')
+  assert.equal(normalize(-5), 0)
+  assert.equal(normalize(8000), 8000)
+  assert.equal(normalize(1), 1000, 'a card is never flashed for a millisecond')
+  assert.equal(normalize(10 * 24 * 60 * 60 * 1000), 24 * 60 * 60 * 1000, 'no card outlives a day')
+  assert.equal(normalize(undefined), 8000, 'a missing dwell falls back to the product default, never to "forever"')
+})
+
+test('showing a card arms its removal, and retracting it disarms that timer', async () => {
+  const internals = host.__internals
+  const tag = 'dsh-ding:timer-1'
+  const shown = await internals.showWindowsToast(
+    { title: 't', body: 'b', tag, lifetimeMs: 60_000 },
+    { platform: 'win32', showToast: async () => ({ shown: true, reason: 'shown' }) },
+  )
+  assert.equal(shown.shown, true)
+  assert.equal(shown.lifetimeMs, 60_000)
+  const armed = internals.liveToasts.get(tag)
+  assert.ok(armed, 'a live card must be tracked so it can be retracted')
+  assert.notEqual(armed.timer, null, 'the dwell timer must be armed')
+
+  const removed = await internals.dismissWindowsToast(tag, {
+    platform: 'win32',
+    removeToast: async (t) => ({ removed: t === tag, reason: 'removed' }),
+  })
+  assert.equal(removed.removed, true)
+  assert.equal(internals.liveToasts.has(tag), false, 'a retracted card is no longer tracked')
+})
+
+test('a card asked to stay until dismissed arms no timer', async () => {
+  const internals = host.__internals
+  const tag = 'dsh-ding:timer-2'
+  await internals.showWindowsToast(
+    { title: 't', body: 'b', tag, lifetimeMs: 0 },
+    { platform: 'win32', showToast: async () => ({ shown: true, reason: 'shown' }) },
+  )
+  assert.equal(internals.liveToasts.get(tag).timer, null)
+  await internals.dismissWindowsToast(tag, { platform: 'win32', removeToast: async () => ({ removed: true }) })
+  assert.equal(internals.liveToasts.has(tag), false)
+})
+
+test('the host sweeps its own stale cards at startup', async () => {
+  let swept = 0
+  const outcome = await host.__internals.sweepWindowsToasts({
+    platform: 'win32',
+    sweepToasts: async () => {
+      swept += 1
+      return { swept: true, reason: 'swept' }
+    },
+  })
+  assert.equal(outcome.swept, true)
+  assert.equal(swept, 1)
+  const skipped = await host.__internals.sweepWindowsToasts({ platform: 'darwin' })
+  assert.equal(skipped.swept, false)
+  assert.equal(skipped.reason, 'unsupported-platform')
+})
+
+test('a card with no tag is never shown, because it could never be retracted', async () => {
+  const outcome = await host.__internals.showWindowsToast(
+    { title: 't', body: 'b' },
+    { platform: 'win32', showToast: async () => ({ shown: true, reason: 'shown' }) },
+  )
+  assert.equal(outcome.shown, false)
+  assert.equal(outcome.reason, 'invalid-tag')
+})
+
+test('the dismissal route retracts one card and refuses a malformed request', async () => {
+  const removed = []
+  const route = {
+    path: '/dsh-ding/dismiss',
+    handler: (request, response) =>
+      host.__internals.handleDismiss(() => null, request, response, {
+        removeToast: async (tag) => {
+          removed.push(tag)
+          return { removed: true, reason: 'removed' }
+        },
+      }),
+  }
+  const ok = await callRoute(route, 'POST', JSON.stringify({ tag: 'dsh-ding:abc-1' }))
+  assert.equal(ok.status, 200)
+  assert.equal(JSON.parse(ok.body).removed, true)
+  assert.deepEqual(removed, ['dsh-ding:abc-1'])
+
+  const bad = await callRoute(route, 'POST', JSON.stringify({ tag: 'nope nope' }))
+  assert.equal(bad.status, 400)
+  assert.equal(JSON.parse(bad.body).reason, 'invalid-tag')
+  assert.deepEqual(removed, ['dsh-ding:abc-1'], 'a refused request must not touch a live card')
+})
+
+test('the Windows toast XML escapes user text and keeps one Open session action', () => {
+  const xml = host.__internals.buildWindowsToastXml({
+    title: 'A&B <tag>',
+    body: 'x \' y "z"',
+    action: '打开会话',
+  })
+  assert.match(xml, /scenario="reminder"/)
+  assert.match(xml, /activationType="protocol"/)
+  assert.match(xml, /launch="dsh:\/\/open"/)
+  assert.match(xml, /<text>A&amp;B &lt;tag&gt;<\/text>/)
+  assert.match(xml, /<action content="打开会话" activationType="protocol" arguments="dsh:\/\/open"\/>/)
+  assert.doesNotMatch(xml, /<text>A&B/)
+})
+
+test('the focus route answers POST only', async () => {
+  const focus = mountHost().find((r) => r.path === '/dsh-ding/focus')
+  const get = await callRoute(focus, 'GET')
+  assert.equal(get.status, 405)
+  assert.equal(get.headers.allow, 'POST')
+  assert.equal(JSON.parse(get.body).reason, 'method-not-allowed')
+})
+
+test('the focus route reports the focus outcome instead of throwing', async () => {
+  const focus = mountHost().find((r) => r.path === '/dsh-ding/focus')
+  const post = await callRoute(focus, 'POST')
+  assert.equal(post.status, 200, 'a refused raise is a report, not a failure')
+  const body = JSON.parse(post.body)
+  assert.equal(typeof body.ok, 'boolean')
+  assert.equal(typeof body.reason, 'string')
+  assert.ok(body.reason.length > 0)
+  // The reason must name the real path it took, so a user's report is actionable.
+  assert.ok(
+    ['focused', 'raised', 'refused', 'window-not-found', 'unsupported-platform', 'koffi-unavailable', 'win32-bindings-unavailable', 'enumeration-failed', 'activation-failed'].includes(body.reason),
+    `unexpected focus reason: ${body.reason}`,
+  )
+})
+
+test('the focus route honours the Connection fence when the composition mounts one', async () => {
+  const focus = mountHost({ connection: { requestRejection: () => 401 } }).find((r) => r.path === '/dsh-ding/focus')
+  const post = await callRoute(focus, 'POST')
+  assert.equal(post.status, 401, 'a request the fence refuses must not raise the window')
+  assert.equal(JSON.parse(post.body).reason, 'unauthorized')
+})
+
+test('the focus route still works when the fence cannot answer', async () => {
+  const focus = mountHost({
+    connection: {
+      requestRejection() {
+        throw new Error('no peer')
+      },
+    },
+  }).find((r) => r.path === '/dsh-ding/focus')
+  const post = await callRoute(focus, 'POST')
+  assert.equal(post.status, 200, 'a fence that throws must not block the focus')
+})
+
+/* ── the sound route & WAV primitives ────────────────────────────────── */
+
+test('the sound route answers POST only and honours the Connection fence', async () => {
+  const denied = mountHost({ connection: { requestRejection: () => 403 } }).find((r) => r.path === '/dsh-ding/sound')
+  const get = await callRoute(denied, 'GET')
+  assert.equal(get.status, 405)
+  assert.equal(get.headers.allow, 'POST')
+
+  const refused = await callRoute(denied, 'POST', '{"kind":"done"}')
+  assert.equal(refused.status, 403)
+  assert.equal(JSON.parse(refused.body).reason, 'unauthorized')
+})
+
+test('the sound route rejects malformed bodies and unknown chime kinds', async () => {
+  const sound = mountHost().find((r) => r.path === '/dsh-ding/sound')
+  const badJson = await callRoute(sound, 'POST', '{not json')
+  assert.equal(badJson.status, 400)
+  assert.equal(JSON.parse(badJson.body).reason, 'invalid-body')
+
+  const badKind = await callRoute(sound, 'POST', '{"kind":"alarm"}')
+  assert.equal(badKind.status, 400)
+  assert.equal(JSON.parse(badKind.body).reason, 'invalid-kind')
+})
+
+test('buildChimeWav produces valid 16-bit mono 44.1kHz RIFF/WAVE chimes', () => {
+  const doneWav = host.__internals.buildChimeWav('done')
+  const askWav = host.__internals.buildChimeWav('ask')
+  for (const wav of [doneWav, askWav]) {
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
+    assert.equal(wav.toString('ascii', 8, 12), 'WAVE')
+    assert.equal(wav.toString('ascii', 12, 16), 'fmt ')
+    assert.equal(wav.readUInt16LE(20), 1, 'PCM audio format')
+    assert.equal(wav.readUInt16LE(22), 1, 'mono channel')
+    assert.equal(wav.readUInt32LE(24), 44100, '44.1kHz sample rate')
+    assert.equal(wav.readUInt16LE(34), 16, '16-bit PCM')
+    assert.equal(wav.toString('ascii', 36, 40), 'data')
+    const dataBytes = wav.readUInt32LE(40)
+    assert.equal(wav.length, 44 + dataBytes)
+    let peak = 0
+    for (let offset = 44; offset + 1 < wav.length; offset += 2) {
+      const sample = Math.abs(wav.readInt16LE(offset))
+      if (sample > peak) peak = sample
+    }
+    assert.ok(peak > 1000, 'chime waveform must contain audible samples')
+  }
+  assert.ok(askWav.length > doneWav.length, '3-beat ask chime is longer than 2-tone done chime')
+})
+
+test('bindWinmm keeps the PlaySoundW callable and handles missing exports', () => {
+  const bound = host.__internals.bindWinmm({
+    load: (dll) => {
+      assert.equal(dll, 'winmm.dll')
+      return {
+        func: (...args) => () => args[1],
+      }
+    },
+  })
+  assert.ok(bound)
+  assert.equal(bound.playSoundW(), 'PlaySoundW')
+
+  const missing = host.__internals.bindWinmm({
+    load: () => {
+      throw new Error('missing winmm')
+    },
+  })
+  assert.equal(missing, null)
+})
+
+test('playChimeSound writes WAV and invokes PlaySoundW on win32 without throwing', async () => {
+  const baseTmp = path.isAbsolute(os.tmpdir()) ? os.tmpdir() : os.homedir()
+  const tempRoot = fs.mkdtempSync(path.join(baseTmp, 'dsh-ding-test-'))
+  try {
+    const calls = []
+    const outcome = await host.playChimeSound('ask', {
+      platform: 'win32',
+      cacheDir: tempRoot,
+      winmm: {
+        playSoundW(pathBuf, hmod, flags) {
+          calls.push({ pathText: host.__internals.readUtf16(pathBuf), hmod, flags })
+          return 1
+        },
+      },
+    })
+    assert.equal(outcome.played, true)
+    assert.equal(outcome.backend, 'winmm')
+    assert.equal(outcome.reason, 'played')
+    assert.equal(calls.length, 1)
+    assert.ok(calls[0].pathText.endsWith('dsh-ding-ask-v1.wav'))
+    assert.equal(fs.existsSync(calls[0].pathText), true)
+    assert.equal(calls[0].hmod, null)
+    assert.equal(calls[0].flags, 0x00020003, 'SND_FILENAME | SND_ASYNC | SND_NODEFAULT')
+
+    const failed = await host.playChimeSound('done', {
+      platform: 'win32',
+      cacheDir: tempRoot,
+      winmm: { playSoundW: () => 0 },
+    })
+    assert.equal(failed.played, false)
+    assert.equal(failed.reason, 'playsound-failed')
+
+    const unsupported = await host.playChimeSound('done', { platform: 'linux' })
+    assert.equal(unsupported.played, false)
+    assert.equal(unsupported.reason, 'unsupported-platform')
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+/* ── the Win32 primitives ────────────────────────────────────────────── */
+
+test('readUtf16 stops at the first NUL', () => {
+  const buffer = Buffer.alloc(16)
+  buffer.write('DSH', 0, 'utf16le')
+  assert.equal(host.__internals.readUtf16(buffer), 'DSH')
+})
+
+test('toHandle normalizes a missing window to 0n (never null)', () => {
+  const { toHandle } = host.__internals
+  assert.equal(toHandle(null), 0n, 'a null return must not compare equal to a real handle')
+  assert.equal(toHandle(undefined), 0n)
+  assert.equal(toHandle(1234n), 1234n)
+  assert.equal(toHandle(1234), 1234n)
+})
+
+test('focusDesktopWindow reports a reason on every path and never throws', async () => {
+  const outcome = await host.__internals.focusDesktopWindow()
+  assert.equal(typeof outcome.focused, 'boolean')
+  assert.equal(typeof outcome.reason, 'string')
+  if (process.platform !== 'win32') {
+    assert.equal(outcome.focused, false)
+    assert.equal(outcome.reason, 'unsupported-platform')
+  }
+})
+
+test('bindWin32 keeps the callables it binds (koffi.func returns, it does not attach)', () => {
+  // This is the regression for the shipped bug: koffi.func() RETURNS the
+  // callable and does not attach it to the library object, so a binding whose
+  // return value was discarded left `user32.EnumWindows` undefined and every
+  // raise failed as "enumeration-failed". The fake library below deliberately
+  // has NO methods of its own: only the returned callables can satisfy bindWin32.
+  if (process.platform !== 'win32') return
+  const library = {
+    func(...args) {
+      // koffi's real signature: (convention, name, returnType, argTypes)
+      const symbol = args[1]
+      return function boundSymbol() {
+        return symbol
+      }
+    },
+  }
+  const bound = host.__internals.bindWin32({
+    load: () => library,
+    proto: () => ({}),
+    register: () => 0,
+    unregister: () => {},
+    pointer: () => ({}),
+  })
+  assert.ok(bound, 'the binding must succeed against a well-formed surface')
+  assert.equal(typeof bound.enumWindows, 'function', 'enumWindows must be callable, not undefined')
+  assert.equal(typeof bound.setForegroundWindow, 'function')
+  assert.equal(typeof bound.getForegroundWindow, 'function')
+  assert.equal(typeof bound.isIconic, 'function')
+  assert.equal(typeof bound.showWindow, 'function')
+  assert.equal(bound.enumWindows(), 'EnumWindows', 'the retained callable must be the real binding')
+})
+
+test('bindWin32 reports null instead of throwing when a symbol is missing', () => {
+  const bound = host.__internals.bindWin32({
+    load: () => ({}),
+    func: () => {
+      throw new Error('missing export')
+    },
+  })
+  assert.equal(bound, null, 'a missing export is a reported reason, never a throw')
+})
+
+/* ── tray-hidden window discovery ────────────────────────────────────── */
+
+/**
+ * A fake Win32 surface whose EnumWindows visits the given window records.
+ *
+ * Each record: { hwnd: bigint, pid, title, visible, cls?, image? } — cls
+ * defaults to Chromium's window class and image defaults to this process's
+ * own executable, so a record reads as "this app" unless overridden.
+ */
+function fakeWin32SurfaceForWindows(initial) {
+  let windows = initial
+  return {
+    get windows() { return windows },
+    set windows(next) { windows = next },
+    koffi: (() => {
+      // Faithful to the real koffi: named prototypes are registered in a
+      // module-global type registry, and a second registration of the same
+      // name throws "Duplicate type name".
+      const namedTypes = new Set()
+      return {
+        proto: (signature) => {
+          const name = /([A-Za-z_]\w*)\s*\(/.exec(signature)?.[1]
+          if (name !== undefined) {
+            if (namedTypes.has(name)) throw new Error(`Duplicate type name '${name}'`)
+            namedTypes.add(name)
+          }
+          return {}
+        },
+        pointer: () => ({}),
+        register: (cb) => cb,
+        unregister: () => {},
+      }
+    })(),
+    enumWindows: (cb) => { for (const w of windows) cb(w.hwnd) },
+    getWindowThreadProcessId: (hwnd, out) => {
+      out[0] = windows.find((w) => w.hwnd === hwnd)?.pid ?? 0
+      return 1
+    },
+    getClassNameW: (hwnd, buffer) => {
+      buffer.write(windows.find((w) => w.hwnd === hwnd)?.cls ?? 'Chrome_WidgetWin_1', 0, 'utf16le')
+      return 1
+    },
+    isWindowVisible: (hwnd) => (windows.find((w) => w.hwnd === hwnd)?.visible ? 1 : 0),
+    getWindowTextW: (hwnd, buffer) => {
+      const title = windows.find((w) => w.hwnd === hwnd)?.title ?? ''
+      buffer.write(title, 0, 'utf16le')
+      return title.length
+    },
+    openProcess: (_flags, _inherit, pid) => pid,
+    queryFullProcessImageNameW: (handle, _flags, buffer) => {
+      buffer.write(windows.find((w) => w.pid === Number(handle))?.image ?? process.execPath, 0, 'utf16le')
+      return 1
+    },
+    closeHandle: () => 1,
+  }
+}
+
+test('findAppWindow still matches a workspace hidden to the tray', () => {
+  const surface = fakeWin32SurfaceForWindows([
+    { hwnd: 101n, pid: 111, title: '', visible: true },                                      // untitled visible helper
+    { hwnd: 202n, pid: 111, title: 'DSH', visible: false },                                  // workspace hidden to the tray
+    { hwnd: 303n, pid: 111, title: 'DSH', visible: true },                                   // workspace on screen
+    { hwnd: 404n, pid: 222, title: 'DSH', visible: true, image: 'C:\\other\\electron.exe' }, // another Electron app
+    { hwnd: 505n, pid: 111, title: 'DSH', visible: true, cls: 'Other_Widget' },              // wrong window class
+  ])
+  assert.equal(host.__internals.findAppWindow(surface), 303n, 'the on-screen workspace ranks first')
+
+  surface.windows = surface.windows.filter((w) => w.hwnd !== 303n)
+  assert.equal(
+    host.__internals.findAppWindow(surface),
+    202n,
+    'a tray-hidden workspace must still be found instead of reporting window-not-found',
+  )
+})
+
+test('revealWindow restores minimized windows and un-hides tray-hidden ones', () => {
+  const shown = []
+  const api = {
+    isIconic: (hwnd) => hwnd === 1n,
+    isWindowVisible: (hwnd) => (hwnd === 3n ? 1 : 0),
+    showWindow: (hwnd, command) => shown.push([hwnd, command]),
+  }
+  assert.equal(host.__internals.revealWindow(api, 1n), 'restored')
+  assert.equal(host.__internals.revealWindow(api, 2n), 'shown')
+  assert.equal(host.__internals.revealWindow(api, 3n), 'already-visible')
+  assert.deepEqual(
+    shown,
+    [[1n, 9], [2n, 5]],
+    'SW_RESTORE for minimized, SW_SHOW for tray-hidden, nothing for a visible window',
+  )
+})
+
+/* ── waking a tray-hidden window through Electron ───────────────────── */
+
+test('wakeHiddenWindow launches a second Desktop instance without the Node-mode flag', async () => {
+  const calls = []
+  const child = {
+    once(event, callback) {
+      if (event === 'exit') setImmediate(() => callback(0))
+      return this
+    },
+  }
+  const woke = await host.__internals.wakeHiddenWindow({
+    platform: 'win32',
+    execPath: 'C:\\DSH\\dsh.exe',
+    env: { ELECTRON_RUN_AS_NODE: '1', ELECTRON_NO_ATTACH_CONSOLE: '1', PATH: 'C:\\Windows' },
+    spawn: (file, args, options) => {
+      calls.push({ file, args, options })
+      return child
+    },
+  })
+  assert.equal(woke, true)
+  assert.equal(calls.length, 1, 'exactly one extra Desktop launch')
+  assert.equal(calls[0].file, 'C:\\DSH\\dsh.exe', 'the extra launch must be the same Desktop executable')
+  assert.deepEqual(calls[0].args, [], 'a bare launch is enough for second-instance activation')
+  assert.equal(calls[0].options.windowsHide, true, 'no console window may flash')
+  assert.equal(calls[0].options.env.ELECTRON_RUN_AS_NODE, undefined, 'inheriting Node mode would not start the shell')
+  assert.equal(calls[0].options.env.ELECTRON_NO_ATTACH_CONSOLE, undefined)
+  assert.equal(calls[0].options.env.PATH, 'C:\\Windows', 'the rest of the environment is preserved')
+})
+
+test('wakeHiddenWindow reports a launch failure instead of throwing', async () => {
+  const woke = await host.__internals.wakeHiddenWindow({
+    platform: 'win32',
+    execPath: 'C:\\DSH\\dsh.exe',
+    env: {},
+    spawn: () => {
+      throw new Error('spawn denied')
+    },
+  })
+  assert.equal(woke, false)
+})
+
+/** A minimal Win32 surface that only models visibility and foreground state. */
+function fakeFocusSurface({ visible, iconic = false }) {
+  const state = { visible, iconic, foreground: 7n }
+  const shown = []
+  return {
+    state,
+    shown,
+    isWindowVisible: () => (state.visible ? 1 : 0),
+    isIconic: () => (state.iconic ? 1 : 0),
+    isHungAppWindow: () => 0,
+    showWindow: (_hwnd, command) => {
+      shown.push(command)
+      if (command === 5) state.visible = true
+      if (command === 9) state.iconic = false
+    },
+    getForegroundWindow: () => state.foreground,
+    getWindowThreadProcessId: () => 1,
+    getCurrentThreadId: () => 2,
+    attachThreadInput: () => 1,
+    keybdEvent: () => undefined,
+    bringWindowToTop: () => 1,
+    setForegroundWindow: (hwnd) => {
+      state.foreground = hwnd
+      return 1
+    },
+  }
+}
+
+test('a tray-hidden focus wakes the Electron shell instead of only showing the HWND', async () => {
+  const api = fakeFocusSurface({ visible: false })
+  let wakeCalls = 0
+  const outcome = await host.__internals.focusDesktopWindow({
+    platform: 'win32',
+    isDebugEnabled: async () => false,
+    api,
+    hwnd: 123n,
+    wakeHiddenWindow: async () => {
+      wakeCalls += 1
+      api.state.visible = true
+      api.state.foreground = 123n
+      return true
+    },
+  })
+  assert.equal(wakeCalls, 1, 'a tray-hidden window must go through the second-instance wake path')
+  assert.deepEqual(api.shown, [], 'raw SW_SHOW alone leaves the renderer hidden and the window frozen')
+  assert.equal(outcome.focused, true)
+  assert.equal(outcome.reason, 'focused')
+})
+
+test('a failed wake falls back to SW_SHOW but still reports the outcome', async () => {
+  const api = fakeFocusSurface({ visible: false })
+  const outcome = await host.__internals.focusDesktopWindow({
+    platform: 'win32',
+    isDebugEnabled: async () => false,
+    api,
+    hwnd: 123n,
+    wakeHiddenWindow: async () => false,
+  })
+  assert.deepEqual(api.shown, [5], 'the last-resort SW_SHOW must still run')
+  assert.equal(outcome.focused, true)
+})
+
+test('a visible focus never launches a second instance', async () => {
+  const api = fakeFocusSurface({ visible: true })
+  let wakeCalls = 0
+  const outcome = await host.__internals.focusDesktopWindow({
+    platform: 'win32',
+    isDebugEnabled: async () => false,
+    api,
+    hwnd: 123n,
+    wakeHiddenWindow: async () => {
+      wakeCalls += 1
+      return true
+    },
+  })
+  assert.equal(wakeCalls, 0)
+  assert.deepEqual(api.shown, [])
+  assert.equal(outcome.reason, 'focused')
+})
+
+test('findAppWindow is repeatable within one process (koffi proto names are single-use)', () => {
+  // koffi registers named prototypes process-globally; without the per-instance
+  // proto cache every call after the first failed as "enumeration-failed".
+  const surface = fakeWin32SurfaceForWindows([{ hwnd: 777n, pid: 111, title: 'DSH', visible: false }])
+  assert.equal(host.__internals.findAppWindow(surface), 777n)
+  assert.equal(host.__internals.findAppWindow(surface), 777n, 'the second call must reuse the cached prototype')
+  assert.equal(host.__internals.findAppWindow(surface), 777n, 'the third call must reuse the cached prototype')
+})
+
+test('debug route toggles logging, writes JSONL logs when enabled, and opens log dir', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-debug-test-'))
+  let openedDir = null
+  const debugRoute = {
+    path: '/dsh-ding/debug',
+    handler: (req, res) =>
+      host.__internals.handleDebug(() => null, req, res, {
+        logDir: tmpDir,
+        openDir: async (dir) => {
+          openedDir = dir
+          return { opened: true, logDir: dir, reason: 'opened' }
+        },
+      }),
+  }
+  try {
+    host.__internals.resetDebugStateForTests()
+    const status0 = await callRoute(debugRoute, 'POST', JSON.stringify({ action: 'status' }))
+    assert.equal(status0.status, 200)
+    assert.equal(JSON.parse(status0.body).enabled, false)
+    assert.equal(JSON.parse(status0.body).retentionDays, 7, 'default retention is seven days')
+
+    const logOff = await callRoute(debugRoute, 'POST', JSON.stringify({ action: 'log', event: 'ignored-event' }))
+    assert.equal(JSON.parse(logOff.body).written, false)
+
+    const enableRes = await callRoute(debugRoute, 'POST', JSON.stringify({ action: 'set', enabled: true }))
+    assert.equal(enableRes.status, 200)
+    assert.equal(JSON.parse(enableRes.body).enabled, true)
+    assert.equal(JSON.parse(enableRes.body).retentionDays, 7)
+
+    const retainRes = await callRoute(
+      debugRoute,
+      'POST',
+      JSON.stringify({ action: 'set', enabled: true, retentionDays: 3 }),
+    )
+    assert.equal(retainRes.status, 200)
+    assert.equal(JSON.parse(retainRes.body).retentionDays, 3)
+    const stored = JSON.parse(fs.readFileSync(path.join(tmpDir, 'debug-config.json'), 'utf8'))
+    assert.deepEqual(stored, { enabled: true, retentionDays: 3 })
+
+    fs.writeFileSync(path.join(tmpDir, 'dsh-ding-2020-01-01.log'), 'stale\n')
+    const logOn = await callRoute(
+      debugRoute,
+      'POST',
+      JSON.stringify({ action: 'log', event: 'notification-click-start', data: { sessionId: 's1' } }),
+    )
+    assert.equal(JSON.parse(logOn.body).written, true)
+    assert.equal(fs.existsSync(path.join(tmpDir, 'dsh-ding-2020-01-01.log')), false, 'a write prunes stale logs')
+
+    const openRes = await callRoute(debugRoute, 'POST', JSON.stringify({ action: 'open-dir' }))
+    assert.equal(openRes.status, 200)
+    assert.equal(JSON.parse(openRes.body).opened, true)
+    assert.equal(openedDir, tmpDir)
+
+    const files = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.log'))
+    assert.equal(files.length, 1, 'one daily log file must be created')
+    const lines = fs.readFileSync(path.join(tmpDir, files[0]), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.ok(lines.some((l) => l.event === 'debug-enabled'))
+    assert.ok(lines.some((l) => l.event === 'notification-click-start' && l.sessionId === 's1'))
+  } finally {
+    host.__internals.resetDebugStateForTests()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('debug log retention deletes only daily files outside the window', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-retention-test-'))
+  const names = [
+    'dsh-ding-2026-11-20.log',
+    'dsh-ding-2026-11-22.log',
+    'dsh-ding-2026-11-23.log',
+    'dsh-ding-2026-11-28.log',
+    'other.log',
+    'dsh-ding-2026-11-22.log.bak',
+    'dsh-ding-2026-13-01.log',
+  ]
+  try {
+    for (const name of names) fs.writeFileSync(path.join(tmpDir, name), 'x\n')
+    const removed = await host.__internals.pruneDebugLogs(tmpDir, 7, new Date('2026-11-29T12:00:00Z'))
+    assert.deepEqual(removed.sort(), ['dsh-ding-2026-11-20.log', 'dsh-ding-2026-11-22.log'])
+    const left = fs.readdirSync(tmpDir).sort()
+    assert.ok(left.includes('dsh-ding-2026-11-23.log'), 'the oldest day inside the seven-day window stays')
+    assert.ok(left.includes('dsh-ding-2026-11-28.log'), 'the newest day stays')
+    assert.ok(left.includes('other.log'), 'unrelated files are never touched')
+    assert.ok(left.includes('dsh-ding-2026-11-22.log.bak'), 'non-daily names are never touched')
+    assert.ok(left.includes('dsh-ding-2026-13-01.log'), 'malformed dates are never touched')
+    assert.deepEqual(await host.__internals.pruneDebugLogs(tmpDir, 0, new Date('2026-11-29T12:00:00Z')), [])
+  } finally {
+    host.__internals.resetDebugStateForTests()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('activation maintenance prunes old logs even while logging is disabled', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-maintenance-test-'))
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'debug-config.json'),
+      JSON.stringify({ enabled: false, retentionDays: 2 }),
+      'utf8',
+    )
+    fs.writeFileSync(path.join(tmpDir, 'dsh-ding-2020-01-01.log'), 'old\n')
+    host.__internals.resetDebugStateForTests()
+    const removed = await host.__internals.maintainDebugLogs(tmpDir)
+    assert.deepEqual(removed, ['dsh-ding-2020-01-01.log'])
+    assert.equal(fs.existsSync(path.join(tmpDir, 'dsh-ding-2020-01-01.log')), false)
+  } finally {
+    host.__internals.resetDebugStateForTests()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

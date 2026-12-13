@@ -1,0 +1,1069 @@
+/**
+ * Headless test for dsh-ding's client bundle.
+ *
+ * Loads the REAL lib/client.js into a fake browser + fake cordis host and
+ * asserts the observable contract: registration ids/slots, transition
+ * detection, and the shape of the rendered tree.
+ *
+ * Each case loads a FRESH module instance (re-evaluating the bundle), because
+ * the bundle keeps its toast list in module scope — exactly like the shipped
+ * client plugins — and one page gets one instance.
+ */
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+const CLIENT_PATH = fileURLToPath(new URL('../lib/client.js', import.meta.url))
+const SOURCE = readFileSync(CLIENT_PATH, 'utf8')
+
+/* ── fake React ──────────────────────────────────────────────────────── */
+const React = {
+  createElement(type, props, ...children) {
+    return { type, props: props ?? {}, children: children.flat().filter(c => c !== null && c !== undefined && c !== false) }
+  },
+  useState(initial) { return [initial, () => {}] },
+  useEffect() {},
+  useCallback(fn) { return fn },
+  useMemo(fn) { return fn() },
+  useRef(v) { return { current: v } },
+}
+
+/* ── fake browser ────────────────────────────────────────────────────── */
+const styleNodes = []
+const storage = new Map()
+globalThis.window = {
+  localStorage: {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  },
+  addEventListener() {},
+  AudioContext: undefined,
+  webkitAudioContext: undefined,
+  focus() {},
+}
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
+globalThis.document = {
+  head: { appendChild: n => styleNodes.push(n) },
+  getElementById: id => styleNodes.find(n => n.id === id) ?? null,
+  createElement: () => ({ id: '', textContent: '', setAttribute() {} }),
+  addEventListener() {},
+  hasFocus: () => true,
+  visibilityState: 'visible',
+}
+globalThis.Notification = undefined
+globalThis.setTimeout = () => ({ unref() {} })
+
+/* ── load a fresh module instance ────────────────────────────────────── */
+function loadBundle() {
+  let registration = null
+  const windowShim = globalThis.window
+  windowShim.__ModuleLoader__ = { load(reg) { registration = reg } }
+  const factoryFn = new Function('window', 'require', SOURCE + '\n;return window.__ModuleLoader__;')
+  factoryFn(windowShim, () => React)
+  assert.ok(registration, 'bundle must register itself with window.__ModuleLoader__')
+  assert.equal(registration.id, 'dsh-ding')
+  return registration.factory((name) => {
+    assert.equal(name, 'react', 'the bundle only requires react')
+    return React
+  })
+}
+
+/* ── fake cordis client context ──────────────────────────────────────── */
+function makeCtx({ provideUiSession = true } = {}) {
+  const registrations = []
+  const injected = []
+  const services = new Map()
+  const statusListeners = new Set()
+  let statusMap = new Map()
+
+  const ctx = {
+    get(name) { return services.get(name) },
+    effect(fn) {
+      const dispose = fn()
+      return () => { if (typeof dispose === 'function') dispose() }
+    },
+    inject(names, cb) {
+      injected.push(names)
+      if (!provideUiSession) return
+      const inner = Object.create(ctx)
+      inner.uiSession = {
+        sessionStatus: {
+          getSnapshot: () => statusMap,
+          subscribe: (l) => { statusListeners.add(l); return () => statusListeners.delete(l) },
+        },
+      }
+      cb(inner)
+    },
+    slots: {
+      inject(slotName, cb) { cb() },
+      register(options, Component) {
+        registrations.push({ options, Component })
+        return () => {}
+      },
+    },
+  }
+
+  return {
+    ctx,
+    registrations,
+    injected,
+    entry(name) { return registrations.find(r => r.options.name === name) },
+    setStatus(next) {
+      statusMap = next
+      for (const l of [...statusListeners]) l()
+    },
+  }
+}
+
+const RUNNING = { running: true, pendingInteraction: undefined, completionUnread: false }
+const IDLE = { running: false, pendingInteraction: undefined, completionUnread: false }
+const ASKING = { running: true, pendingInteraction: { key: 'q1', kind: 'question' }, completionUnread: false }
+const ASKING_STOPPED = { running: false, pendingInteraction: { key: 'q1', kind: 'question' }, completionUnread: false }
+
+/* ── tests ───────────────────────────────────────────────────────────── */
+
+test('exports an object plugin with apply and inject', () => {
+  const mod = loadBundle()
+  assert.equal(typeof mod.apply, 'function')
+  assert.deepEqual(mod.inject, ['slots'])
+})
+
+test('registers the toast stack, a settings page, and its nav icon', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  assert.deepEqual(
+    h.registrations.map(r => r.options.name).sort(),
+    ['settings.section', 'settings.section.icon', 'shell.overlay'],
+  )
+  const overlay = h.entry('shell.overlay')
+  assert.equal(overlay.options.id, 'ding-toasts')
+  assert.equal(typeof overlay.options.inject, 'function')
+  assert.equal(typeof overlay.Component, 'function')
+  const settings = h.entry('settings.section')
+  assert.equal(settings.options.id, 'ding-settings')
+  assert.equal(typeof settings.options.label, 'function')
+  assert.equal(settings.options.label(), '任务提醒')
+  const icon = h.entry('settings.section.icon')
+  assert.equal(icon.options.id, 'ding-settings', 'the icon pairs with the section by id')
+  assert.equal(typeof icon.Component, 'function')
+})
+
+test('the settings nav icon is a bell, not the shell fallback gear', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const icon = h.entry('settings.section.icon')
+  const tree = icon.Component({ size: 16, active: false })
+  assert.equal(tree.type, 'svg')
+  assert.equal(tree.props.width, 16)
+  assert.equal(tree.props.height, 16)
+  assert.equal(tree.props.viewBox, '0 0 16 16')
+  const paths = tree.children.filter(child => child.type === 'path')
+  assert.equal(paths.length, 2, 'a bell body and a clapper')
+  for (const path of paths) {
+    assert.equal(path.props.stroke, 'currentColor')
+    assert.equal(path.props.fill, undefined, 'the bell stays an outline glyph')
+  }
+  assert.match(paths[0].props.d, /^M8 2\.25/, 'the body starts at the top centre')
+})
+
+test('inject faces are stable objects across calls (renderer caches by identity)', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const overlay = h.entry('shell.overlay')
+  assert.equal(overlay.options.inject(), overlay.options.inject())
+})
+
+test('the baseline snapshot itself is silent', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  assert.equal(face.hooks.toasts.getSnapshot().length, 0, 'baseline must not toast')
+})
+
+test('a finished run pops exactly one done toast', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const toasts = face.hooks.toasts.getSnapshot()
+  assert.equal(toasts.length, 1)
+  assert.equal(toasts[0].kind, 'done')
+  assert.equal(toasts[0].sessionId, 's1')
+})
+
+test('a pending interaction pops an ask toast; answering retires it', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', ASKING]]))
+  let toasts = face.hooks.toasts.getSnapshot()
+  assert.equal(toasts.length, 1)
+  assert.equal(toasts[0].kind, 'ask')
+
+  h.setStatus(new Map([['s1', RUNNING]]))
+  toasts = face.hooks.toasts.getSnapshot()
+  assert.equal(toasts.filter(t => t.kind === 'ask' && !t.leaving).length, 0, 'the ask toast must be dismissed')
+})
+
+test('a stop while still awaiting an answer is not a finished run', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', ASKING]]))
+  h.setStatus(new Map([['s1', ASKING_STOPPED]]))
+  const live = face.hooks.toasts.getSnapshot().filter(t => !t.leaving)
+  assert.equal(live.filter(t => t.kind === 'done').length, 0, 'still awaiting the answer: not a finished run')
+  assert.equal(live.filter(t => t.kind === 'ask').length, 1, 'the ask toast stays')
+})
+
+test('an empty stack renders nothing; a full one renders the bottom-right stack', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const overlay = h.entry('shell.overlay')
+  const face = overlay.options.inject()
+
+  assert.equal(overlay.Component({ useToasts: () => [] }), null, 'an empty stack renders nothing')
+
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const tree = overlay.Component({ useToasts: (sel) => sel(face.hooks.toasts.getSnapshot()) })
+  assert.equal(tree.type, 'div')
+  assert.match(tree.props.className, /ding-stack/)
+  assert.equal(tree.children.length, 1, 'one toast card')
+  // the entry must never cover the viewport: the overlay makes every direct
+  // child clickable, so a full-inset wrapper would swallow app clicks
+  assert.doesNotMatch(mod.__internals.CSS, /\.ding-stack\{[^}]*inset:0/)
+  assert.doesNotMatch(mod.__internals.CSS, /\.ding-layer/)
+})
+
+test('the card is a theme surface, never the always-dark system toast fill', () => {
+  const mod = loadBundle()
+  const css = mod.__internals.CSS
+  // --dsw-alias-toast-bg is neutral-bluish-800 even in the light theme: label
+  // text on it is unreadable, which is what a hard-coded toast fill produces.
+  assert.doesNotMatch(css, /--dsw-alias-toast-bg/, 'the system toast fill does not follow the light theme')
+  assert.doesNotMatch(css, /--dsw-alias-toast-label/)
+  assert.match(css, /\.ding-toast\{[^}]*background:var\(--dsw-alias-bg-layer-2\)/, 'the card must paint the theme surface')
+  assert.match(css, /\.ding-toast\{[^}]*box-shadow:var\(--dsw-elevation-panel/, 'the card must float on the shell elevation')
+  assert.match(css, /\.ding-toast\[data-kind=ask\]\{border-color:var\(--dsw-alias-state-warn-secondary\);\}/, 'the awaiting-answer card keeps the approval-card hairline')
+})
+
+test('settings page renders the toggles, switches, and preview controls with valid font sizes', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  // --dsw-font-xs-13 is a CSS font shorthand, not a font-size value; passing it
+  // to font-size is rejected by the browser and falls back to 16px everywhere.
+  assert.doesNotMatch(mod.__internals.CSS, /font-size:var\(--dsw-font-xs-13\)/)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const render = (node) => {
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return render(node.type(node.props))
+    return { ...node, children: (node.children || []).map(render) }
+  }
+  const tree = render(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    setSetting: (k, v) => calls.push([k, v]),
+    previewNative: () => {},
+  }))
+  assert.equal(tree.type, 'div')
+  assert.match(tree.props.className, /ding-settings/)
+  const walk = (n, out = []) => {
+    if (!n || typeof n !== 'object') return out
+    out.push(n)
+    for (const c of n.children || []) walk(c, out)
+    return out
+  }
+  const nodes = walk(tree)
+  const switches = nodes.filter(n => n.type === 'button' && n.props.role === 'switch')
+  assert.equal(switches.length, 4, 'four toggle switches for toast, native, sound, and debug')
+  switches[0].props.onClick()
+  assert.deepEqual(calls[0], ['toast', !face.hooks.settings.getSnapshot().toast])
+  const selects = nodes.filter(n => n.type === 'select')
+  assert.equal(selects.length, 2, 'duration and log-retention selectors')
+  assert.equal(selects[1].props.value, '7', 'retention defaults to seven days')
+  selects[1].props.onChange({ target: { value: '14' } })
+  assert.deepEqual(calls.at(-1), ['retentionDays', 14])
+  const status = nodes.filter(n => n.props?.className === 'ding-status')
+  assert.equal(status.length, 1, 'permission status pill')
+})
+
+test('settings writes persist and notify subscribers', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  let calls = 0
+  const off = face.hooks.settings.subscribe(() => { calls += 1 })
+  face.setSetting('toast', false)
+  assert.equal(calls, 1)
+  assert.equal(face.hooks.settings.getSnapshot().toast, false)
+  assert.equal(storage.get('dsh-ding.settings.v1').includes('"toast":false'), true)
+  off()
+})
+
+test('changing the log-retention window syncs the host settings including it', async () => {
+  const fetches = []
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) })
+  }
+  try {
+    storage.delete('dsh-ding.settings.v1')
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('retentionDays', 14)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(fetches.length, 1, 'one host settings sync')
+    assert.equal(fetches[0].input, '/dsh-ding/debug')
+    assert.deepEqual(JSON.parse(fetches[0].init.body), {
+      action: 'set',
+      enabled: false,
+      retentionDays: 14,
+    })
+    assert.equal(face.hooks.settings.getSnapshot().retentionDays, 14)
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('the console preview hook pops a toast on demand', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  globalThis.window['dsh-ding'].preview('ask')
+  const toasts = face.hooks.toasts.getSnapshot()
+  assert.equal(toasts.length, 1)
+  assert.equal(toasts[0].kind, 'ask')
+})
+
+test('a shell without uiSession still mounts the settings page', () => {
+  const mod = loadBundle()
+  const h = makeCtx({ provideUiSession: false })
+  assert.doesNotThrow(() => mod.apply(h.ctx))
+  assert.ok(h.registrations.some(r => r.options.name === 'settings.section'))
+  assert.deepEqual(h.injected[0], ['uiSession', 'uiSession.sessionStatus'])
+})
+
+test('native notification tags are short and stable per session', () => {
+  const mod = loadBundle()
+  const longId = 'session-6bfa0d2f-6631-4109-9ce5-96d1a8567e6e'
+  const tag = mod.__internals.notificationTag(longId)
+  assert.match(tag, /^dsh-ding:[a-z0-9]+$/)
+  assert.ok(tag.length <= 32, `tag '${tag}' must fit the Windows toast cap`)
+  assert.equal(tag, mod.__internals.notificationTag(longId), 'the same session keeps one stable base tag')
+  assert.notEqual(tag, mod.__internals.notificationTag('session-other'), 'different sessions must not collide')
+})
+
+test('each reminder gets its own instance tag so Windows never replaces a live card', () => {
+  const mod = loadBundle()
+  const sessionId = 'session-6bfa0d2f-6631-4109-9ce5-96d1a8567e6e'
+  const first = mod.__internals.notificationInstanceTag(sessionId, 1)
+  const second = mod.__internals.notificationInstanceTag(sessionId, 2)
+  assert.match(first, /^dsh-ding:[a-z0-9]+-[a-z0-9]+$/)
+  assert.ok(first.length <= 40, `instance tag '${first}' must fit the Windows toast cap`)
+  assert.notEqual(first, second, 'two reminders of one session must never share a tag')
+  assert.ok(
+    first.startsWith(mod.__internals.notificationTag(sessionId)),
+    'the instance tag keeps the session base so logs stay traceable',
+  )
+})
+
+test('a hidden page sends one native notification with the short tag', () => {
+  const calls = []
+  class FakeNotification {
+    static permission = 'granted'
+    static requestPermission() { return Promise.resolve('granted') }
+    constructor(title, options) { calls.push({ title, options }) }
+    close() {}
+  }
+  const previousNotification = globalThis.Notification
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.Notification = FakeNotification
+  globalThis.document.hasFocus = () => false
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    assert.equal(calls.length, 1, 'the hidden page must hand the reminder to the OS')
+    assert.equal(calls[0].title, 'DSH · s1')
+    assert.match(calls[0].options.tag, /^dsh-ding:[a-z0-9]+-[a-z0-9]+$/)
+    assert.ok(calls[0].options.tag.length <= 40)
+    assert.equal(calls[0].options.requireInteraction, true, 'the banner must stay clickable until the user acts')
+  } finally {
+    globalThis.Notification = previousNotification
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('Windows reminders go through the host toast with an Open session action', async () => {
+  const opened = []
+  const fetches = []
+  const focusListeners = []
+  let pageNotifications = 0
+  const previousNavigator = globalThis.navigator
+  const previousNotification = globalThis.Notification
+  const previousHasFocus = globalThis.document.hasFocus
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousAdd = globalThis.window.addEventListener
+  const previousRemove = globalThis.window.removeEventListener
+  globalThis.navigator = { language: 'zh-CN', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  globalThis.Notification = class FakeNotification {
+    static permission = 'granted'
+    constructor() { pageNotifications += 1 }
+    close() {}
+  }
+  globalThis.document.hasFocus = () => false
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.window.addEventListener = (type, listener) => { if (type === 'focus') focusListeners.push(listener) }
+  globalThis.window.removeEventListener = () => {}
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(input === '/dsh-ding/notify'
+        ? { ok: true, shown: true, reason: 'shown' }
+        : { ok: true, focused: true }),
+    })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    h.ctx.get = (name) =>
+      name === 'uiWorkspace'
+        ? { openSession: (id) => opened.push(id) }
+        : name === 'sessions'
+          ? { list: { getSnapshot: () => ({ ids: ['s1'], byId: {} }) } }
+          : undefined
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(pageNotifications, 0, 'the page Notification must not draw the Windows toast')
+    const notify = fetches.find((entry) => entry.input === '/dsh-ding/notify')
+    assert.ok(notify, 'the client must ask the host for the native toast')
+    const payload = JSON.parse(notify.init.body)
+    assert.deepEqual(payload, {
+      title: 'DSH · s1',
+      body: '任务结束 — 这轮任务跑完了，回来看结果',
+      action: '打开会话',
+      sessionId: 's1',
+      kind: 'done',
+      tag: 'dsh-ding:3hoi1-1',
+      lifetimeMs: 8000,
+    })
+    assert.equal(payload.lifetimeMs, 8000, 'the configured dwell must reach the OS card, not just the in-app one')
+    assert.equal(focusListeners.length, 1, 'the page must arm exactly one activation listener')
+    focusListeners[0]()
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(opened, ['s1'], 'the toast activation opens its session')
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/focus').length, 1)
+  } finally {
+    globalThis.navigator = previousNavigator
+    globalThis.Notification = previousNotification
+    globalThis.document.hasFocus = previousHasFocus
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.window.addEventListener = previousAdd
+    globalThis.window.removeEventListener = previousRemove
+  }
+})
+
+test('a failed host toast falls back to the page notification', async () => {
+  const calls = []
+  class FakeNotification {
+    static permission = 'granted'
+    constructor(title, options) { calls.push({ title, options }) }
+    close() {}
+  }
+  const previousNavigator = globalThis.navigator
+  const previousNotification = globalThis.Notification
+  const previousHasFocus = globalThis.document.hasFocus
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  globalThis.navigator = { language: 'zh-CN', userAgent: 'Windows NT 10.0' }
+  globalThis.Notification = FakeNotification
+  globalThis.document.hasFocus = () => false
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, shown: false, reason: 'powershell-failed' }) })
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(calls.length, 1, 'a failed native toast must not lose the reminder')
+    assert.equal(calls[0].options.requireInteraction, true)
+  } finally {
+    globalThis.navigator = previousNavigator
+    globalThis.Notification = previousNotification
+    globalThis.document.hasFocus = previousHasFocus
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('a notification click asks the host to raise the window before it navigates', async () => {
+  const calls = []
+  class FakeNotification {
+    static permission = 'granted'
+    static requestPermission() { return Promise.resolve('granted') }
+    constructor(title, options) { calls.push({ title, options, self: this }) }
+    close() {}
+  }
+  const fetches = []
+  const opened = []
+  const previousNotification = globalThis.Notification
+  const previousFetch = globalThis.fetch
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.Notification = FakeNotification
+  globalThis.document.hasFocus = () => false
+  // The window-raise is a Host round trip; record it and answer success.
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, focused: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    // uiWorkspace is what the click navigates through; record the session id.
+    h.ctx.get = (name) =>
+      name === 'uiWorkspace'
+        ? { openSession: (id) => opened.push(id) }
+        : name === 'sessions'
+          ? { list: { getSnapshot: () => ({ ids: ['s1'], byId: {} }) } }
+          : undefined
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    assert.equal(calls.length, 1, 'the hidden page hands the reminder to the OS')
+
+    calls[0].self.onclick()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(fetches.length, 1, 'the click must ask the Host to raise the window')
+    assert.equal(fetches[0].input, '/dsh-ding/focus')
+    assert.equal(fetches[0].init.method, 'POST')
+    assert.deepEqual(opened, ['s1'], 'the click still navigates to its session')
+  } finally {
+    globalThis.Notification = previousNotification
+    globalThis.fetch = previousFetch
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('a refused window raise still navigates (the click never dies with it)', async () => {
+  const calls = []
+  class FakeNotification {
+    static permission = 'granted'
+    static requestPermission() { return Promise.resolve('granted') }
+    constructor(title, options) { calls.push({ title, options, self: this }) }
+    close() {}
+  }
+  const opened = []
+  const previousNotification = globalThis.Notification
+  const previousFetch = globalThis.fetch
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.Notification = FakeNotification
+  globalThis.document.hasFocus = () => false
+  globalThis.fetch = () => Promise.reject(new Error('host unreachable'))
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    h.ctx.get = (name) =>
+      name === 'uiWorkspace'
+        ? { openSession: (id) => opened.push(id) }
+        : name === 'sessions'
+          ? { list: { getSnapshot: () => ({ ids: ['s1'], byId: {} }) } }
+          : undefined
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    calls[0].self.onclick()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(opened, ['s1'], 'a failed raise must not swallow the navigation')
+  } finally {
+    globalThis.Notification = previousNotification
+    globalThis.fetch = previousFetch
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('locale snapshot objects select their active language', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  h.ctx.get = (name) => (name === 'locale' ? { getLocale: () => ({ active: 'en', locales: [], revision: 1 }) } : undefined)
+  mod.apply(h.ctx)
+  assert.equal(mod.__internals.copy().pluginName, 'Ding')
+})
+
+function makeFakeAudioContextClass({ initialState = 'running', resumeAsync = false } = {}) {
+  const instances = []
+  class FakeAudioContext {
+    constructor() {
+      this.state = initialState
+      this.currentTime = 1
+      this.destination = {}
+      this.oscillators = []
+      this.resumeCalls = 0
+      instances.push(this)
+    }
+    resume() {
+      this.resumeCalls += 1
+      if (!resumeAsync) {
+        this.state = 'running'
+        return Promise.resolve()
+      }
+      return Promise.resolve().then(() => {
+        this.state = 'running'
+      })
+    }
+    createOscillator() {
+      const osc = {
+        type: '',
+        frequency: { value: 0 },
+        connect() {},
+        start(at) { osc.startedAt = at },
+        stop(at) { osc.stoppedAt = at },
+      }
+      this.oscillators.push(osc)
+      return osc
+    }
+    createGain() {
+      return {
+        gain: {
+          setValueAtTime() {},
+          exponentialRampToValueAtTime() {},
+        },
+        connect() {},
+      }
+    }
+  }
+  return { FakeAudioContext, instances }
+}
+
+test('local desktop chimes route through /dsh-ding/sound without double-playing WebAudio', async () => {
+  const fetches = []
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousAudioContext = globalThis.window.AudioContext
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true, backend: 'winmm' }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', ASKING]]))
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(fetches.length, 2)
+    assert.equal(fetches[0].input, '/dsh-ding/sound')
+    assert.deepEqual(JSON.parse(fetches[0].init.body), { kind: 'done' })
+    assert.deepEqual(JSON.parse(fetches[1].init.body), { kind: 'ask' })
+    assert.equal(instances.length, 0, 'WebAudio fallback must stay quiet when host played')
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.window.AudioContext = previousAudioContext
+  }
+})
+
+test('when host sound is unavailable, WebAudio fallback awaits async resume instead of dropping', async () => {
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass({ initialState: 'suspended', resumeAsync: true })
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousAudioContext = globalThis.window.AudioContext
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: false, played: false, reason: 'unsupported-platform' }) })
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', ASKING]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0].resumeCalls, 1)
+    assert.deepEqual(
+      instances[0].oscillators.map((o) => o.frequency.value),
+      [880, 1108.73, 880],
+      'async resume must still schedule the full 3-beat ask pattern',
+    )
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.window.AudioContext = previousAudioContext
+  }
+})
+
+test('remote browser origins skip host sound and play locally via WebAudio', async () => {
+  const fetches = []
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass({ initialState: 'running' })
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousAudioContext = globalThis.window.AudioContext
+  globalThis.window.location = { protocol: 'https:', hostname: 'remote.example.com' }
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.fetch = (input) => {
+    fetches.push(input)
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    assert.equal(mod.__internals.canUseHostSound(), false)
+    mod.__internals.chime('done')
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(fetches.length, 0, 'a remote browser must not ring the server host')
+    assert.equal(instances.length, 1)
+    assert.deepEqual(instances[0].oscillators.map((o) => o.frequency.value), [987.77, 1318.51])
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.window.AudioContext = previousAudioContext
+  }
+})
+
+test('first user gesture unlocks AudioContext early and previewNative chimes when granted', async () => {
+  const listeners = new Map()
+  const removed = []
+  const notifications = []
+  const fetches = []
+  class FakeNotification {
+    static permission = 'granted'
+    static requestPermission() { return Promise.resolve('granted') }
+    constructor(title, options) { notifications.push({ title, options }) }
+    close() {}
+  }
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass({ initialState: 'suspended', resumeAsync: false })
+  const previousAdd = globalThis.document.addEventListener
+  const previousRemove = globalThis.document.removeEventListener
+  const previousNotification = globalThis.Notification
+  const previousAudioContext = globalThis.window.AudioContext
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  globalThis.document.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, [])
+    listeners.get(type).push(fn)
+  }
+  globalThis.document.removeEventListener = (type, fn) => {
+    removed.push([type, fn])
+  }
+  globalThis.Notification = FakeNotification
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    assert.ok(listeners.has('pointerdown'))
+    assert.ok(listeners.has('keydown'))
+    listeners.get('pointerdown')[0]()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0].state, 'running')
+    assert.ok(removed.some(([type]) => type === 'pointerdown'))
+
+    const settingsFace = h.entry('settings.section').options.inject()
+    settingsFace.previewNative()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(notifications.length, 1)
+    assert.equal(fetches.length, 1)
+    assert.equal(fetches[0].input, '/dsh-ding/sound')
+
+    settingsFace.setSetting('sound', false)
+    settingsFace.previewNative()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(notifications.length, 2)
+    assert.equal(fetches.length, 1, 'previewNative must stay silent when sound toggle is off')
+
+    FakeNotification.permission = 'default'
+    settingsFace.setSetting('sound', true)
+    settingsFace.previewNative()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(notifications.length, 2, 'previewNative does not fire without permission')
+    assert.equal(fetches.length, 1, 'previewNative does not chime when OS toast could not show')
+
+    settingsFace.setSetting('debug', true)
+    await settingsFace.openLogDir()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.ok(
+      fetches.some((f) => f.input === '/dsh-ding/debug' && JSON.parse(f.init.body).action === 'set'),
+      'toggling debug syncs state to host /dsh-ding/debug',
+    )
+    assert.ok(
+      fetches.some((f) => f.input === '/dsh-ding/debug' && JSON.parse(f.init.body).action === 'open-dir'),
+      'openLogDir posts open-dir to host /dsh-ding/debug',
+    )
+  } finally {
+    storage.delete('dsh-ding.settings.v1')
+    globalThis.document.addEventListener = previousAdd
+    globalThis.document.removeEventListener = previousRemove
+    globalThis.Notification = previousNotification
+    globalThis.window.AudioContext = previousAudioContext
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('a superseded reminder retracts the OS card it replaces', async () => {
+  const fetches = []
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousNavigator = globalThis.navigator
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.navigator = { language: 'zh-CN', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.document.hasFocus = () => false
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(input === '/dsh-ding/notify' ? { ok: true, shown: true, reason: 'shown' } : { ok: true, removed: true }),
+    })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/notify').length, 1)
+    assert.equal(mod.__internals.liveHostToasts.size, 1)
+
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/notify').length, 2, 'the new reminder still shows')
+    assert.ok(
+      fetches.some((entry) => entry.input === '/dsh-ding/dismiss'),
+      'the superseded card must be retracted instead of stacking up',
+    )
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.navigator = previousNavigator
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('the configured dwell reaches the OS card, and 0 means keep it until retracted', () => {
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  const lifetime = mod.__internals.nativeLifetimeMs
+  face.setSetting('durationMs', 8000)
+  assert.equal(lifetime('done'), 8000, 'a finished task follows the setting')
+  assert.equal(lifetime('ask'), 8000, 'the OS card for an unanswered question follows it too — it was the one left sitting on screen')
+  face.setSetting('durationMs', 0)
+  assert.equal(lifetime('done'), 0, 'the "until dismissed" choice keeps the card')
+  face.setSetting('durationMs', 4000)
+  assert.equal(lifetime('done'), 4000)
+})
+
+test('answering the question retracts the matching OS card as well as the in-app toast', async () => {
+  const fetches = []
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousNavigator = globalThis.navigator
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.navigator = { language: 'zh-CN', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.document.hasFocus = () => false
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(
+        input === '/dsh-ding/notify'
+          ? { ok: true, shown: true, reason: 'shown', tag: JSON.parse(init.body).tag }
+          : { ok: true, removed: true },
+      ),
+    })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', ASKING]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    const notify = fetches.find((entry) => entry.input === '/dsh-ding/notify')
+    assert.ok(notify, 'the awaiting-answer reminder must reach the OS')
+    const tag = JSON.parse(notify.init.body).tag
+    assert.ok(mod.__internals.liveHostToasts.has(tag), 'the page must remember the card it put on screen')
+
+    h.setStatus(new Map([['s1', IDLE]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    const dismiss = fetches.find((entry) => entry.input === '/dsh-ding/dismiss')
+    assert.ok(dismiss, 'answering must retract the OS card, not leave it on screen')
+    assert.deepEqual(JSON.parse(dismiss.init.body), { tag })
+    assert.equal(mod.__internals.liveHostToasts.has(tag), false)
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.navigator = previousNavigator
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('closing the in-app toast also retracts its OS card', async () => {
+  const fetches = []
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousNavigator = globalThis.navigator
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.navigator = { language: 'zh-CN', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.document.hasFocus = () => false
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(input === '/dsh-ding/notify' ? { ok: true, shown: true, reason: 'shown' } : { ok: true, removed: true }),
+    })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    const overlay = h.entry('shell.overlay').options.inject()
+    const [toast] = overlay.hooks.toasts.getSnapshot()
+    assert.ok(toast, 'the finished-task toast must be on screen')
+    overlay.dismiss(toast.key)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.ok(
+      fetches.some((entry) => entry.input === '/dsh-ding/dismiss'),
+      'clicking × must take the system card down with the in-app card',
+    )
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.navigator = previousNavigator
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('native notifications retain strong refs by tag and log full lifecycle events when debug is enabled', async () => {
+  const calls = []
+  class FakeNotification {
+    static permission = 'granted'
+    static requestPermission() { return Promise.resolve('granted') }
+    constructor(title, options) { calls.push({ title, options, self: this }) }
+    close() {}
+  }
+  const debugEvents = []
+  const previousNotification = globalThis.Notification
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.Notification = FakeNotification
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.document.hasFocus = () => false
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/debug') {
+      const payload = JSON.parse(init.body)
+      if (payload.action === 'log') debugEvents.push(payload)
+    }
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const settingsFace = h.entry('settings.section').options.inject()
+    settingsFace.setSetting('debug', true)
+
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    assert.equal(calls.length, 1)
+    const tag = calls[0].options.tag
+    assert.equal(mod.__internals.activeNotifications.size, 1)
+    assert.equal(mod.__internals.activeNotifications.get(tag).notification, calls[0].self)
+
+    calls[0].self.onshow()
+    calls[0].self.onclose()
+    assert.equal(mod.__internals.activeNotifications.size, 0, 'onclose must release the retained reference')
+
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    assert.equal(calls.length, 2)
+    assert.notEqual(calls[0].options.tag, calls[1].options.tag, 'a second reminder must not replace the first card')
+    assert.equal(mod.__internals.activeNotifications.size, 1)
+    calls[1].self.onerror()
+    assert.equal(mod.__internals.activeNotifications.size, 0, 'onerror must release the retained reference')
+
+    const names = debugEvents.map((e) => e.event)
+    assert.ok(names.includes('native-notify-created'))
+    assert.ok(names.includes('native-notify-show'))
+    assert.ok(names.includes('native-notify-close'))
+    assert.ok(names.includes('native-notify-error'))
+  } finally {
+    storage.delete('dsh-ding.settings.v1')
+    globalThis.Notification = previousNotification
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})

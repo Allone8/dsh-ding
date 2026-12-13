@@ -1,0 +1,17 @@
+# dsh-ding — bundle patch layer.
+#
+# This package now ships a real host half. The row below mounts it as a Loader
+# entry, which does two things at once:
+#
+#   1. it puts the client bundle (lib/client.js, declared as dsh.client in
+#      package.json) onto the boot graph served to the web GUI, and
+#   2. it runs lib/index.js in the Host, mounting /dsh-ding/focus (raises the
+#      Windows Desktop window on notification click) and /dsh-ding/sound
+#      (plays reminder chimes natively on Windows/macOS hosts).
+#
+# Mount this package by listing "dsh-ding" in the profile's
+# dsh.profile.bundles, or with an equivalent - insert row in the profile's
+# own cordis.patch.yml. Both are the same row: same id, same name.
+- insert:
+    - id: ding
+      name: dsh-ding

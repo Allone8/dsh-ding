@@ -1,0 +1,129 @@
+# dsh-ding
+
+DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**任务结束**（这一轮跑完 / 停下），或**任务中断等待你回答**（agent 提问、方案评审等），在界面**右下角弹窗**提醒；支持系统通知与提示音（Windows / macOS / Linux 及远程浏览器均可用）。
+
+## 行为
+
+- **右下角弹窗（默认开）**：全平台可用。在 GUI 右下角叠出提示卡片；点击卡片跳到对应会话，点 × 关闭。“任务结束”弹窗默认 8 秒自动消失；“等你回答”弹窗保留到回答（或手动关闭），最长 10 分钟。配色跟随 DSH 的明暗主题：浅色主题下是浅色卡片，深色主题下是深色卡片；状态靠左侧圆点（绿=完成 / 橙=等你回答）和“等你回答”的琥珀色描边区分。
+- **系统通知（默认开）**：全平台可用（Windows 通知中心 / macOS 通知中心 / Linux 桌面通知 / 浏览器通知）。窗口最小化或未聚焦时通过系统级通知提醒；浏览器首次需要授权，插件会在你第一次点击页面时自动请求，也可以在设置里手动开启。Windows 由宿主通过 WinRT 显示提醒通知，底部按钮为“打开会话”（而非 Chromium 自动补的“关闭”）；其他平台保留普通 Web Notification 路径。**系统通知同样按“弹窗停留时间”自动收起**：Windows 的提醒卡片（`scenario="reminder"`）按微软文档是“一直留到被关掉”，而平台没有提供缩短显示时长的 API，所以宿主自己记时，到点用 `ToastNotificationManager.History.Remove(tag, group, appId)` 把这张卡片摘掉（实测立即消失，通知中心也不残留）。选“直到手动关闭”时卡片才常驻；提醒提前失效（你回答了问题、打开了会话、点了 × ）时，客户端会立刻请求宿主摘卡。
+- **提示音（默认开）**：弹窗或系统通知出现时播一声轻提示音（done 双音 / ask 三连音）。在本地桌面端默认由宿主进程直接调用系统音频播放（Windows 走 `winmm.dll` `PlaySoundW`、macOS 走 `/usr/bin/afplay`），即使窗口最小化、藏入托盘或尚未点击过页面也能稳定发声；Linux 或远程浏览器访问时自动回退到浏览器 WebAudio。
+- **点击弹窗** → 打开对应会话；会话被查看后（系统标记已读）自动收掉对应弹窗。
+- **点击系统通知正文或“打开会话”按钮** → 跳到对应会话；在 **Windows 桌面端** 还会自动将最小化、隐藏到系统托盘或被其他程序挡住的 DSH 窗口恢复并提到前台（macOS / Linux 会尝试页面聚焦并切到对应会话，暂不支持系统层强行取消最小化/置顶）。
+
+### 平台支持一览
+
+| 能力 | Windows 桌面端 | macOS 桌面端 | Linux / 远程浏览器 |
+| --- | --- | --- | --- |
+| 右下角应用内弹窗与设置页 | 支持 | 支持 | 支持 |
+| 系统通知 | 支持（宿主 WinRT，失败回退 Web Notification） | 支持（Web Notification，需授权） | 支持（Web Notification，需授权） |
+| 提示音（含最小化/后台） | 宿主原生（`winmm.dll`） | 宿主原生（`afplay`） | 自动回退浏览器 WebAudio |
+| 点击通知切回会话 | 支持 | 支持 | 支持 |
+| 点击通知还原最小化/托盘隐藏并置顶窗口 | 支持（Win32） | 仅切会话 | 仅切会话 |
+
+### 为什么声音与提窗要由宿主半边做
+
+页面运行在沙箱化的渲染进程里，一方面受浏览器自动播放策略与后台节流影响，另一方面外壳 `preload` 没有暴露“激活窗口”的通道，渲染进程里的 `window.focus()` 只能在页面内部移动焦点，既不能还原最小化或隐藏到系统托盘的 `BrowserWindow`，也拿不到系统前台。
+
+因此插件在宿主进程（`lib/index.js`）额外挂载了三个可选路由：
+
+- **`POST /dsh-ding/sound`**：本地访问（`dsh-app:` 或 `127.0.0.1` / `localhost` / `::1`）时优先请求宿主直接放音 —— Windows 下通过 `koffi` 调用 `winmm.dll!PlaySoundW` 异步播放缓存 WAV，macOS 下调用 `/usr/bin/afplay`。若宿主不支持（如 Linux）或当前为远程浏览器访问，客户端自动回退到 WebAudio（并在首次鼠标/键盘交互时预解锁 `AudioContext`）。
+- **`POST /dsh-ding/notify`**：由宿主通过 Windows WinRT `ToastNotificationManager` 显示系统提醒（`scenario="reminder"`），并声明“打开会话”按钮；按钮和通知正文都通过 `dsh://open` 拉起并聚焦 DSH。页面在重新获得焦点时打开对应会话。宿主不可用或 PowerShell 失败时自动回退到普通 Web Notification。请求体带 `tag`（这张卡的主键，也是之后摘卡的依据）和 `lifetimeMs`（停留时长，0 = 常驻直到被摘掉）；宿主到点自行摘卡，并在响应里回报它实际采用的 `tag` 与 `lifetimeMs`。
+- **`POST /dsh-ding/dismiss`**：把已经弹出、但已经不需要的系统卡片立刻摘掉（`{ tag }`）。客户端在“问题被回答 / 会话被打开 / 点了 × / 插件卸载”时调用，避免应用内弹窗已经收掉、系统卡片却还挂在屏幕上。
+- **`POST /dsh-ding/focus`**：点击系统通知时先请求宿主提窗。Windows 下按类名 `Chrome_WidgetWin_1` 且同可执行文件路径精确匹配本应用窗口（**含隐藏到系统托盘的窗口**）：最小化先 `SW_RESTORE`；**托盘隐藏不直接 `ShowWindow(SW_SHOW)`**，而是再启动一次同一可执行文件，让已运行实例经 Electron 的 `second-instance` → `window.show()` 恢复——`win.hide()` 隐藏的窗口若只做原生 `SW_SHOW`，HWND 虽可见，渲染进程却仍是 `document.visibilityState === "hidden"`，界面会停在最后一帧且无法点击（即“窗口打开了但卡死”）。恢复后再经 `AttachThreadInput` → 合成一次 Alt → `BringWindowToTop` + `SetForegroundWindow` 完成前台化；非 Windows 平台或缺少 `koffi` 时会返回原因并安全放行，客户端仍会正常切换到对应会话。
+
+信号源是客户端 `uiSession.sessionStatus`（每个会话的 `running` / `pendingInteraction` / `completionUnread`），即 GUI 侧边栏状态点用的同一份状态；只对**状态迁移**弹窗，页面刷新或插件加载都不会补发旧提醒。
+
+## 设置
+
+设置 → 任务提醒：
+
+- 右下角弹窗 开/关
+- 系统通知 开/关（含权限状态与手动开启按钮）
+- 提示音 开/关
+- 弹窗停留时间：4 秒 / 8 秒 / 15 秒 / 30 秒 / 直到手动关闭（**应用内弹窗与系统通知（含“等你回答”提醒）共用这一项**）
+- 诊断日志 开/关 + 打开日志文件夹；日志按 UTC 日期写入 `dsh-ding-YYYY-MM-DD.log`
+- 日志保留：3 / 7（默认）/ 14 / 30 天 / 永久保留；写入和插件启动时自动删除超出保留天数的旧日志
+- “试一下弹窗”预览按钮（无视开关，总能预览）；“试一下系统通知”直接验证当前环境的系统通知与提示音是否可达
+
+设置存于浏览器 localStorage（键 `dsh-ding.settings.v1`）。
+
+> 系统通知受操作系统与浏览器权限控制：如果在 Windows 通知设置/专注助手、macOS 系统通知设置、Linux 桌面通知或浏览器权限中关闭了 DSH 通知，系统弹窗会被拦截，插件无法绕过。
+
+## 预览钩子
+
+浏览器控制台：
+
+```js
+window["dsh-ding"].preview("done") // 预览任务结束弹窗
+window["dsh-ding"].preview("ask")  // 预览等待回答弹窗
+```
+
+## 安装
+
+本包同时提供客户端与宿主半边（见 `cordis.patch.yml`）：把包放进 profile 的 `node_modules`，并让 Loader 挂上 `ding` 行 —— 这一行既把客户端 bundle 送上启动图，也在宿主里挂载 `/dsh-ding/focus`、`/dsh-ding/sound`、`/dsh-ding/notify` 与 `/dsh-ding/dismiss` 路由。
+
+> `koffi` 仅在 Windows 宿主用于提窗与 `PlaySoundW` 放音（DSH 桌面端自带，位于 `app.asar/dsh/node_modules/koffi`）；macOS 提示音使用系统自带 `/usr/bin/afplay`，不依赖 `koffi`；Linux 与远程浏览器在缺少宿主支持时也会静默降级，不影响插件加载与弹窗提醒。
+
+1. 装进 profile（以桌面端默认 profile `~/.dsh/profiles/desktop` 为例）：
+
+   Windows（PowerShell）：
+
+   ```powershell
+   cd $HOME\.dsh\profiles\desktop
+   & "<DSH>\resources\runtime\primary-runtime\dependencies\node\node.exe" `
+     "<DSH>\resources\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.mjs" `
+     add --save-exact "link:<插件源码目录>"
+   ```
+
+   macOS / Linux（bash / zsh）：
+
+   ```bash
+   cd ~/.dsh/profiles/desktop
+   pnpm add --save-exact "link:/path/to/dsh-ding"
+   ```
+
+   其中 `<DSH>` 是 DSH 安装目录（含 `DeepSeek Harness.exe` 的那一层）。用 `link:` 装成本机开发模式；装给别人或固定副本可用 `file:`。
+
+2. 在 `~/.dsh/profiles/desktop/cordis.patch.yml` 追加：
+
+   ```yaml
+   - insert:
+       - id: ding
+         name: dsh-ding
+   ```
+
+3. **完全退出并重启 DSH**（关键）：`dsh-hmr` 会监视 patch 文件，但首次挂载新增客户端 bundle 与宿主路由需要一次完整重启才会进入启动图。
+
+4. 打开页面后：设置里多出“任务提醒”页；控制台有 `[dsh-ding] client half active` 一行，宿主日志有 `[dsh-ding] host half active` 一行。
+
+### 卸载
+
+删除第 2 步的 insert 行，重启 DSH，再执行 `pnpm remove dsh-ding`。
+
+## 结构
+
+- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音）、`/dsh-ding/notify`（Windows WinRT 提醒通知）与 `/dsh-ding/dismiss`（按 tag 摘掉系统卡片）路由
+- `lib/client.js` — client 半：`shell.overlay` 的 toast 栈、`settings.section` 的设置页、系统通知与 WebAudio 兜底
+- `cordis.patch.yml` — carrier bundle 的 loader 行
+- `test/client.test.mjs` — 客户端无头单测（假 DOM + 假 React + 假 Cordis context）
+- `test/host.test.mjs` — 宿主单测（路由鉴权、WAV 生成、Win32/winmm 与跨平台降级路径）
+
+客户端半是**零构建**的纯 JS：通过 `window.__ModuleLoader__.load({ id, factory })` 注册，只 `require("react")`。在 `link:` 开发模式下，只改 `lib/client.js` 刷新页面即可生效；修改 `lib/index.js` 后需完全重启 DSH 让宿主重新挂载。
+
+## 测试
+
+```powershell
+cd <插件源码目录>
+$env:ELECTRON_RUN_AS_NODE = "1"
+& "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
+```
+
+也可直接用 Node.js >= 22 运行 `npm test`（共 72 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置，以及宿主通知/提窗/提示音路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
+
+## 设计要点
+
+- **不改动既有 UI**：只往 `shell.overlay`（框架为 toast 栈预留的全局浮层）加一个新条目，不替换任何已有条目。
+- **不拦截点击**：浮层给每个直接子元素开 `pointer-events:auto`，所以条目根节点就是右下角的小栈，**不是**全屏 wrapper（否则会吞掉整个应用的点击）。
+- **只对状态迁移弹窗**：首帧快照只当基线，不补发历史提醒。
+- **配色跟随主题**：卡面用 `--dsw-alias-bg-layer-2`、文字用 `--dsw-alias-label-*`、描边和阴影用 `--dsw-elevation-*`，所以明暗主题各是各的色。**刻意不用** `--dsw-alias-toast-bg`：那是壳里“系统提示”的固定深色底（浅色主题下仍是近黑的 `neutral-bluish-800`），再配 label 文字就成了看不清的黑块。
+- **一切可选**：缺 slot、缺服务、缺 `Notification` / `AudioContext` / `koffi` / `afplay` / Windows PowerShell 时静默降级，绝不让外壳报错；宿主通知不可用时仍回退到原 Web Notification。

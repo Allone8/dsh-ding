@@ -18,7 +18,8 @@
     "INSTALL.md"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.3.0-rc.2"
   },
   "keywords": [
     "dsh",

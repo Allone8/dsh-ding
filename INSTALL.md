@@ -180,7 +180,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 144` / `fail 0`。
+也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 170` / `fail 0`。
 
 ---
 

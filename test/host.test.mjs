@@ -1137,3 +1137,47 @@ test('normalizeSettings accepts longtaskThresholdMs only within the 60000-720000
   assert.equal(filled.longtaskThresholdMs, 600000, 'a missing threshold defaults to ten minutes')
   assert.throws(() => host.__internals.normalizeSettings({ ...base, longtask: 1 }), /invalid settings value: longtask/)
 })
++
+test('the settings defaults include templates for the five events, all blank', () => {
+  const defaults = host.__internals.DEFAULT_SETTINGS
+  assert.deepEqual(defaults.templates, {
+    done: { title: '', body: '' },
+    approval: { title: '', body: '' },
+    'plan-review': { title: '', body: '' },
+    question: { title: '', body: '' },
+    longtask: { title: '', body: '' },
+  })
+})
+
+test('normalizeSettings accepts a templates object and fills missing template slots with blanks', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  const normalized = host.__internals.normalizeSettings({ ...base, templates: { done: { title: '完成 {sessionTitle}', body: '好' } } })
+  assert.deepEqual(normalized.templates.done, { title: '完成 {sessionTitle}', body: '好' })
+  assert.deepEqual(normalized.templates.approval, { title: '', body: '' }, 'missing event slots keep the blank default')
+  assert.deepEqual(host.__internals.normalizeSettings({}).templates, base.templates)
+})
+
+test('normalizeSettings rejects malformed templates and unknown template keys', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  for (const templates of [
+    null,
+    'x',
+    [],
+    { bogus: { title: '', body: '' } },
+    { done: { title: 1, body: '' } },
+    { done: { title: '', body: '', extra: '' } },
+  ]) {
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, templates }), /templates/)
+  }
+})
+
+test('POST settings round-trips a templates document through the settings route', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const settings = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+  settings.templates.approval = { title: '{toolName} 等你', body: '审批 {sessionTitle}' }
+  const res = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings, baseRevision: 0 }))
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body).settings.templates.approval, { title: '{toolName} 等你', body: '审批 {sessionTitle}' })
+  const again = await callRoute(settingsRouteFor(domain), 'GET')
+  assert.deepEqual(JSON.parse(again.body).settings.templates.approval, { title: '{toolName} 等你', body: '审批 {sessionTitle}' })
+})

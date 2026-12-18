@@ -1178,6 +1178,22 @@ test('normalizeSettings rejects malformed templates and unknown template keys', 
   }
 })
 
+test('normalizeSettings rejects unknown template variables with the same whitelist as the client', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  for (const templates of [
+    { done: { title: '{bogus}', body: '' } },
+    { done: { title: '', body: '{bogus}' } },
+    { 'plan-review': { title: 'hi {SessionTitle}', body: '' } },
+  ]) {
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, templates }), /templates/)
+  }
+  const allowed = host.__internals.normalizeSettings({
+    ...base,
+    templates: { done: { title: '{sessionTitle} {event} {time} {projectName} {toolName} {duration} {sessionId}', body: '孤立 { 与未闭合 {' } },
+  })
+  assert.ok(allowed.templates.done.title.includes('{sessionTitle}'))
+})
+
 test('POST settings round-trips a templates document through the settings route', async () => {
   const domain = makeSettingsDomain(defaultSettingsDocument())
   const settings = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
@@ -1187,6 +1203,17 @@ test('POST settings round-trips a templates document through the settings route'
   assert.deepEqual(JSON.parse(res.body).settings.templates.approval, { title: '{toolName} 等你', body: '审批 {sessionTitle}' })
   const again = await callRoute(settingsRouteFor(domain), 'GET')
   assert.deepEqual(JSON.parse(again.body).settings.templates.approval, { title: '{toolName} 等你', body: '审批 {sessionTitle}' })
+})
+
+test('POST settings rejects a template with an unknown variable and writes nothing', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const settings = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+  settings.templates.done.title = '{bogus}'
+  const res = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings, baseRevision: 0 }))
+  assert.equal(res.status, 400)
+  assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'invalid' })
+  assert.equal(domain.writes, 0)
+  assert.equal(domain.document.revision, 0)
 })
 
 
@@ -1403,7 +1430,7 @@ test('playChimeSound scales the built-in WAV by soundVolume on win32', async () 
   }
 })
 
-test('macOS afplay receives -v derived from soundVolume', async () => {
+test('macOS afplay applies soundVolume once to the unscaled built-in WAV', async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-test-'))
   try {
     const afplayPath = path.join(tempRoot, 'afplay')
@@ -1417,9 +1444,38 @@ test('macOS afplay receives -v derived from soundVolume', async () => {
     assert.equal(out.played, true)
     assert.equal(out.backend, 'afplay')
     assert.deepEqual(spawns[0].args.slice(0, 2), ['-v', '0.5'])
-    assert.ok(spawns[0].args[2].endsWith('dsh-ding-done-v1-vol50.wav'))
+    assert.ok(spawns[0].args[2].endsWith('dsh-ding-done-v1.wav'), 'the built-in WAV is not pre-scaled when afplay applies -v')
+    assert.deepEqual(fs.readFileSync(spawns[0].args[2]), host.__internals.buildChimeWav('done', 100), 'the cached WAV stays at full scale')
+    assert.equal(fs.existsSync(path.join(tempRoot, 'dsh-ding-done-v1-vol50.wav')), false, 'no pre-scaled copy is written')
     await host.playChimeSound('done', { platform: 'darwin', afplayPath, cacheDir: tempRoot, volume: 100, spawn })
     assert.deepEqual(spawns[1].args.slice(0, 2), ['-v', '1'])
+    assert.ok(spawns[1].args[2].endsWith('dsh-ding-done-v1.wav'))
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('macOS afplay leaves a custom sound unscaled on disk and applies volume only through -v', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-test-'))
+  try {
+    const afplayPath = path.join(tempRoot, 'afplay')
+    fs.writeFileSync(afplayPath, '')
+    const dataDir = path.join(tempRoot, 'data')
+    fs.mkdirSync(dataDir, { recursive: true })
+    const wav = buildTestWav({ seconds: 0.1 })
+    const file = 'dsh-ding-sound-custom.wav'
+    fs.writeFileSync(path.join(dataDir, file), wav)
+    const spawns = []
+    const spawn = (command, args, options) => {
+      spawns.push({ command, args, options })
+      return { on() {}, unref() {} }
+    }
+    const out = await host.playChimeSound('done', { platform: 'darwin', afplayPath, cacheDir: tempRoot, dataDir, volume: 50, customSound: { name: 'x.wav', file }, spawn })
+    assert.equal(out.played, true)
+    assert.deepEqual(spawns[0].args.slice(0, 2), ['-v', '0.5'])
+    assert.equal(spawns[0].args[2], path.join(dataDir, file), 'the original custom copy is played in place')
+    assert.deepEqual(fs.readFileSync(spawns[0].args[2]), wav)
+    assert.deepEqual(fs.readdirSync(tempRoot).filter((name) => name.includes('custom')), [], 'no scaled custom copy is made on macOS')
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true })
   }

@@ -10,6 +10,7 @@ DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**�
 - **通知模板**：按事件类型五类（任务结束 / 审批提醒 / 计划评审 / 提问 / 长任务运行中）各一份 title + body 模板，一份模板同时管应用内弹窗与系统通知（`DSH · ` 前缀、徽标、时间、按钮、悬停提示是固定装饰，不进模板；留空回退该事件 zh/en 默认文案）。7 个变量：`{sessionTitle}`、`{event}`、`{time}`、`{projectName}`、`{toolName}`（仅审批）、`{duration}`（仅长任务）、`{sessionId}`，名字大小写敏感，取不到渲染空串；只做单花括号查表替换，其余文字原样（换行照留、字面花括号无需转义）。未知变量保存时拒绝并标红「未知变量 {name}」；空/纯空白或渲染后为空白回退默认；标题 80 / 正文 200 码点，渲染超长截断并补「…」。
 - **系统通知（默认开）**：全平台可用（Windows 通知中心 / macOS 通知中心 / Linux 桌面通知 / 浏览器通知）。窗口最小化或未聚焦时通过系统级通知提醒；浏览器首次需要授权，插件会在你第一次点击页面时自动请求，也可以在设置里手动开启。Windows 由宿主通过 WinRT 显示提醒通知，底部按钮为“打开会话”（而非 Chromium 自动补的“关闭”）；其他平台保留普通 Web Notification 路径。**系统通知同样按“弹窗停留时间”自动收起**：Windows 的提醒卡片（`scenario="reminder"`）按微软文档是“一直留到被关掉”，而平台没有提供缩短显示时长的 API，所以宿主自己记时，到点用 `ToastNotificationManager.History.Remove(tag, group, appId)` 把这张卡片摘掉（实测立即消失，通知中心也不残留）。选“直到手动关闭”时卡片才常驻；提醒提前失效（你回答了问题、打开了会话、点了 × ）时，客户端会立刻请求宿主摘卡。
 - **提示音（默认开）**：弹窗或系统通知出现时播一声轻提示音（done 双音 / ask 三连音）。在本地桌面端默认由宿主进程直接调用系统音频播放（Windows 走 `winmm.dll` `PlaySoundW`、macOS 走 `/usr/bin/afplay`），即使窗口最小化、藏入托盘或尚未点击过页面也能稳定发声；Linux 或远程浏览器访问时自动回退到浏览器 WebAudio。
+- **自定义铃声与音量**：一套全局自定义 WAV 铃声，所有提醒都播它（不按事件分）；可「恢复默认」回内置 done 双音 / ask 三连音（不新增审批音，不做音色库）。设置页用系统文件选择器选 .wav（16-bit PCM、44.1 / 48 kHz、单 / 双声道、≤ 1 MB、≤ 10 秒；不合格当场拒绝并提示，macOS 不放宽），选中即复制到宿主数据目录 `dshPath('data','dsh-ding','sounds')` 按内容 hash 命名，设置只记副本文件名和显示名（`customSound: {name,file}`）不记原路径，换文件或清除时删旧副本。音量 0–100 整数滑块默认 100（只作用于提示音，0 = 静音，不等于关掉「提示音」开关），一个全局值对内置音与自定义铃声都生效：Windows 逐样本缩放 WAV、macOS `afplay -v`、WebAudio `GainNode`。试听按钮用当前音色当前音量走真提醒同一条播放链路（宿主→WebAudio 兜底），只放声不弹通知。Windows / macOS 桌面端完整（宿主进程发声，最小化 / 未聚焦也响）；Linux 与远程浏览器仅页面内 WebAudio（需用户手势解锁，未解锁无声）。
 - **点击弹窗** → 打开对应会话；会话被查看后（系统标记已读）自动收掉对应弹窗。
 - **点击系统通知正文或“打开会话”按钮** → 跳到对应会话；在 **Windows 桌面端** 还会自动将最小化、隐藏到系统托盘或被其他程序挡住的 DSH 窗口恢复并提到前台（macOS / Linux 会尝试页面聚焦并切到对应会话，暂不支持系统层强行取消最小化/置顶）。
 
@@ -20,6 +21,7 @@ DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**�
 | 右下角应用内弹窗与设置页 | 支持 | 支持 | 支持 |
 | 系统通知 | 支持（宿主 WinRT，失败回退 Web Notification） | 支持（Web Notification，需授权） | 支持（Web Notification，需授权） |
 | 提示音（含最小化/后台） | 宿主原生（`winmm.dll`） | 宿主原生（`afplay`） | 自动回退浏览器 WebAudio |
+| 自定义铃声与音量 | 完整（宿主逐样本缩放 WAV） | 完整（`afplay -v`） | 仅页面内 WebAudio（需手势解锁） |
 | 点击通知切回会话 | 支持 | 支持 | 支持 |
 | 点击通知还原最小化/托盘隐藏并置顶窗口 | 支持（Win32） | 仅切会话 | 仅切会话 |
 
@@ -29,7 +31,8 @@ DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**�
 
 因此插件在宿主进程（`lib/index.js`）额外挂载了三个可选路由：
 
-- **`POST /dsh-ding/sound`**：本地访问（`dsh-app:` 或 `127.0.0.1` / `localhost` / `::1`）时优先请求宿主直接放音 —— Windows 下通过 `koffi` 调用 `winmm.dll!PlaySoundW` 异步播放缓存 WAV，macOS 下调用 `/usr/bin/afplay`。若宿主不支持（如 Linux）或当前为远程浏览器访问，客户端自动回退到 WebAudio（并在首次鼠标/键盘交互时预解锁 `AudioContext`）。
+- **`POST /dsh-ding/sound`**：本地访问（`dsh-app:` 或 `127.0.0.1` / `localhost` / `::1`）时优先请求宿主直接放音 —— Windows 下通过 `koffi` 调用 `winmm.dll!PlaySoundW` 异步播放缓存 WAV，macOS 下调用 `/usr/bin/afplay`（带 `-v` 音量）。请求体可带 `volume`（0–100）与 `customSound`（副本文件名）；宿主会按 dsh_ding_settings 的 `soundVolume` / `customSound` 播放自定义铃声。若宿主不支持（如 Linux）或当前为远程浏览器访问，客户端自动回退到 WebAudio（并在首次鼠标/键盘交互时预解锁 `AudioContext`）。
+- **`POST /dsh-ding/sound/custom`**：上传候选自定义 WAV（JSON `{name, dataBase64}`）——宿主复验 16-bit PCM / 44.1 或 48 kHz / 单或双声道 / ≤1 MB / ≤10 秒后写到 `dshPath('data','dsh-ding','sounds')` 下按内容 sha256 命名的副本；`GET /dsh-ding/sound/custom?file=<副本文件名>` 返回字节供 WebAudio `decodeAudioData` 兜底。
 - **`POST /dsh-ding/notify`**：由宿主通过 Windows WinRT `ToastNotificationManager` 显示系统提醒（`scenario="reminder"`），并声明“打开会话”按钮；按钮和通知正文都通过 `dsh://open` 拉起并聚焦 DSH。页面在重新获得焦点时打开对应会话。宿主不可用或 PowerShell 失败时自动回退到普通 Web Notification。请求体带 `tag`（这张卡的主键，也是之后摘卡的依据）和 `lifetimeMs`（停留时长，0 = 常驻直到被摘掉）；宿主到点自行摘卡，并在响应里回报它实际采用的 `tag` 与 `lifetimeMs`。
 - **`POST /dsh-ding/dismiss`**：把已经弹出、但已经不需要的系统卡片立刻摘掉（`{ tag }`）。客户端在“问题被回答 / 会话被打开 / 点了 × / 插件卸载”时调用，避免应用内弹窗已经收掉、系统卡片却还挂在屏幕上。
 - **`POST /dsh-ding/focus`**：点击系统通知时先请求宿主提窗。Windows 下按类名 `Chrome_WidgetWin_1` 且同可执行文件路径精确匹配本应用窗口（**含隐藏到系统托盘的窗口**）：最小化先 `SW_RESTORE`；**托盘隐藏不直接 `ShowWindow(SW_SHOW)`**，而是再启动一次同一可执行文件，让已运行实例经 Electron 的 `second-instance` → `window.show()` 恢复——`win.hide()` 隐藏的窗口若只做原生 `SW_SHOW`，HWND 虽可见，渲染进程却仍是 `document.visibilityState === "hidden"`，界面会停在最后一帧且无法点击（即“窗口打开了但卡死”）。恢复后再经 `AttachThreadInput` → 合成一次 Alt → `BringWindowToTop` + `SetForegroundWindow` 完成前台化；非 Windows 平台或缺少 `koffi` 时会返回原因并安全放行，客户端仍会正常切换到对应会话。
@@ -45,7 +48,8 @@ DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**�
 - **诊断日志**：诊断日志 开/关 + 打开日志文件夹；日志按 UTC 日期写入 `dsh-ding-YYYY-MM-DD.log`；日志保留 3 / 7（默认）/ 14 / 30 天 / 永久保留（写入和插件启动时自动删除超出保留天数的旧日志）
 - **事件开关**：审批提醒 / 计划评审 / 提问 / 长任务运行中 四个事件级总闸，默认全开；关掉 = 该事件不弹窗、不响铃、不发系统通知。长任务运行中行内有「阈值 [10] 分钟（1–120）」的分钟整数输入（默认 10、步长 1，存 longtaskThresholdMs，60000–7200000 毫秒）。toast / native / sound 三个通道开关仍照旧总管所有事件（在「通道与通用」）。任务结束没有独立开关。
 - **通知模板**：五类事件 tab —— 任务结束 / 审批提醒 / 计划评审 / 提问 / 长任务运行中；每类 标题模板（0 / 80）+ 正文模板（0 / 200）；7 个变量白名单（`{sessionTitle}` `{event}` `{time}` `{projectName}` `{toolName}` `{duration}` `{sessionId}`，toolName 仅审批、duration 仅长任务）；未知变量提示与「恢复默认文案」。
-- **铃声与音量 / 导入 / 导出** 两类随对应能力在后续实施切片补齐。
+- **铃声与音量**：音量 0–100 整数滑块 + 数值 + 「试听」；「选择 WAV 文件…」系统文件选择器（无路径输入框）、当前文件名或「未选择」、「恢复默认」；约束 `.wav · 16-bit PCM · 44.1/48 kHz · 单/双声道 · ≤ 1 MB · ≤ 10 秒`；平台说明「Windows / macOS 桌面端完整；Linux 与远程浏览器仅页面内 WebAudio。试听走真提醒同一条播放链路（只放声，不弹通知）」。自定义铃声全局一份（存 `customSound: {name,file}`），换文件或恢复默认会删旧副本；`soundVolume` 默认 100。
+- **导入 / 导出** 随对应能力在后续实施切片补齐。
 
 设置以宿主 JSON 文档 `dsh_ding_settings`（`$DSH_HOME/storages/dsh_ding_settings.json`）为唯一真源，读写走 `GET/POST /dsh-ding/settings`，用 `revision` 做乐观并发（409 时刷新）。首次升级会把本浏览器 localStorage 的旧 6 键设置自动静默迁入（宿主已有值则宿主赢，迁完 localStorage 作为写穿镜像缓存保留）。宿主不可用时自动回退 localStorage，并在设置页提示「当前为本机浏览器存储，宿主不可用。恢复后以宿主为准。」，窗口重新聚焦时重试。
 
@@ -104,7 +108,7 @@ window["dsh-ding"].preview("ask")  // 预览等待回答弹窗
 
 ## 结构
 
-- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音）、`/dsh-ding/notify`（Windows WinRT 提醒通知）、`/dsh-ding/dismiss`（按 tag 摘掉系统卡片）与 `/dsh-ding/settings`（宿主 JSON 设置文档，带 revision 乐观并发）路由
+- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音，带 `-v` 音量）、`/dsh-ding/sound/custom`（自定义 WAV 上传校验与 hash 副本）、`/dsh-ding/notify`（Windows WinRT 提醒通知）、`/dsh-ding/dismiss`（按 tag 摘掉系统卡片）与 `/dsh-ding/settings`（宿主 JSON 设置文档，带 revision 乐观并发）路由
 - `lib/client.js` — client 半：`shell.overlay` 的 toast 栈、`settings.section` 的设置页、系统通知与 WebAudio 兜底
 - `cordis.patch.yml` — carrier bundle 的 loader 行
 - `test/client.test.mjs` — 客户端无头单测（假 DOM + 假 React + 假 Cordis context）
@@ -120,7 +124,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`（共 170 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、审批提醒与事件开关、长任务运行中提醒与阈值、通知模板（五类事件、7 变量白名单与保存校验）、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
+也可直接用 Node.js >= 22 运行 `npm test`（共 200 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、审批提醒与事件开关、长任务运行中提醒与阈值、通知模板（五类事件、7 变量白名单与保存校验）、自定义铃声与音量（WAV 校验、hash 副本、音量缩放、试听与 WebAudio 降级）、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
 
 ## 设计要点
 

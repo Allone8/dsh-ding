@@ -36,7 +36,7 @@ host.__internals.resetDebugStateForTests()
 /* ── the route ───────────────────────────────────────────────────────── */
 
 /** Build the fake host context `apply()` expects and return the routes it mounted. */
-function mountHost({ provideWebServer = true, connection } = {}) {
+function mountHost({ provideWebServer = true, connection, dshPath } = {}) {
   const registered = []
   const webServer = {
     register(route) {
@@ -48,6 +48,7 @@ function mountHost({ provideWebServer = true, connection } = {}) {
     get(name) {
       if (name === 'webServer') return webServer
       if (name === 'connection') return connection
+      if (name === 'dshPath') return dshPath
       return undefined
     },
     inject(names, cb) {
@@ -97,20 +98,22 @@ test('the host half exports a Cordis function plugin', () => {
 
 test('apply() mounts the focus, sound, debug, notification and dismissal routes without replacing anything', () => {
   const routes = mountHost()
-  assert.equal(routes.length, 6)
+  assert.equal(routes.length, 7)
   const focus = routes.find((r) => r.path === '/dsh-ding/focus')
   const sound = routes.find((r) => r.path === '/dsh-ding/sound')
+  const customSound = routes.find((r) => r.path === '/dsh-ding/sound/custom')
   const debug = routes.find((r) => r.path === '/dsh-ding/debug')
   const notify = routes.find((r) => r.path === '/dsh-ding/notify')
   const dismiss = routes.find((r) => r.path === '/dsh-ding/dismiss')
   const settings = routes.find((r) => r.path === '/dsh-ding/settings')
   assert.ok(focus, 'focus route must be mounted')
   assert.ok(sound, 'sound route must be mounted')
+  assert.ok(customSound, 'custom sound route must be mounted')
   assert.ok(debug, 'debug route must be mounted')
   assert.ok(notify, 'native notification route must be mounted')
   assert.ok(dismiss, 'native notification dismissal route must be mounted')
   assert.ok(settings, 'settings route must be mounted')
-  for (const route of [focus, sound, debug, notify, dismiss, settings]) {
+  for (const route of [focus, sound, customSound, debug, notify, dismiss, settings]) {
     assert.equal(route.kind, 'exact', 'an exact route can never shadow a prefix owner')
     assert.equal(typeof route.handler, 'function')
   }
@@ -898,10 +901,10 @@ function makeSettingsDomain(document) {
   }
 }
 
-function settingsRouteFor(domain) {
+function settingsRouteFor(domain, options = {}) {
   return {
     path: '/dsh-ding/settings',
-    handler: (request, response) => host.__internals.handleSettings(() => null, request, response, { domain }),
+    handler: (request, response) => host.__internals.handleSettings(() => null, request, response, { domain, ...options }),
   }
 }
 
@@ -1180,4 +1183,297 @@ test('POST settings round-trips a templates document through the settings route'
   assert.deepEqual(JSON.parse(res.body).settings.templates.approval, { title: '{toolName} 等你', body: '审批 {sessionTitle}' })
   const again = await callRoute(settingsRouteFor(domain), 'GET')
   assert.deepEqual(JSON.parse(again.body).settings.templates.approval, { title: '{toolName} 等你', body: '审批 {sessionTitle}' })
+})
+
+
+/* ── #20 custom sound & volume ─────────────────────────────────────────── */
+
+test('the settings defaults include soundVolume 100 and customSound null', () => {
+  const defaults = host.__internals.DEFAULT_SETTINGS
+  assert.equal(defaults.soundVolume, 100)
+  assert.equal(defaults.customSound, null)
+  const filled = host.__internals.normalizeSettings({})
+  assert.equal(filled.soundVolume, 100)
+  assert.equal(filled.customSound, null)
+})
+
+test('normalizeSettings accepts soundVolume only as an integer from 0 to 100', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  for (const value of [0, 1, 50, 100]) {
+    assert.equal(host.__internals.normalizeSettings({ ...base, soundVolume: value }).soundVolume, value)
+  }
+  for (const value of [-1, 101, 1.5, '100', null, true]) {
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, soundVolume: value }), /invalid settings value: soundVolume/)
+  }
+})
+
+test('normalizeSettings accepts customSound only as null or a name-file object', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  assert.equal(host.__internals.normalizeSettings({ ...base, customSound: null }).customSound, null)
+  assert.deepEqual(host.__internals.normalizeSettings({ ...base, customSound: { name: '我的一天.wav', file: 'abcd.wav' } }).customSound, {
+    name: '我的一天.wav',
+    file: 'abcd.wav',
+  })
+  for (const customSound of [
+    'x.wav',
+    [],
+    {},
+    { name: '', file: 'abcd.wav' },
+    { name: 'x.wav' },
+    { name: 'x.wav', file: '' },
+    { name: 'x.wav', file: '../evil.wav' },
+    { name: 'x.wav', file: 'abcd.txt' },
+    { name: 'x.wav', file: 'abcd.wav', extra: 1 },
+  ]) {
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, customSound }), /customSound/)
+  }
+})
+
+
+function buildTestWav({ sampleRate = 44100, channels = 1, bits = 16, audioFormat = 1, seconds = 1 } = {}) {
+  const blockAlign = (channels * bits) / 8
+  const dataBytes = Math.floor(sampleRate * seconds) * blockAlign
+  const wav = Buffer.alloc(44 + dataBytes)
+  wav.write('RIFF', 0, 'ascii')
+  wav.writeUInt32LE(36 + dataBytes, 4)
+  wav.write('WAVE', 8, 'ascii')
+  wav.write('fmt ', 12, 'ascii')
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(audioFormat, 20)
+  wav.writeUInt16LE(channels, 22)
+  wav.writeUInt32LE(sampleRate, 24)
+  wav.writeUInt32LE(sampleRate * blockAlign, 28)
+  wav.writeUInt16LE(blockAlign, 32)
+  wav.writeUInt16LE(bits, 34)
+  wav.write('data', 36, 'ascii')
+  wav.writeUInt32LE(dataBytes, 40)
+  for (let i = 0; i < dataBytes; i += 2) wav.writeInt16LE(1000, 44 + i)
+  return wav
+}
+
+test('validateCustomSoundWav accepts 16-bit PCM WAVs at 44.1 or 48 kHz mono or stereo', () => {
+  for (const options of [{}, { sampleRate: 48000 }, { channels: 2 }, { sampleRate: 48000, channels: 2 }]) {
+    const result = host.__internals.validateCustomSoundWav(buildTestWav(options))
+    assert.equal(result.ok, true, JSON.stringify(options))
+    assert.equal(result.info.sampleRate, options.sampleRate ?? 44100)
+    assert.equal(result.info.channels, options.channels ?? 1)
+  }
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ seconds: 10 })).ok, true, 'exactly 10 seconds is allowed')
+  assert.equal(host.__internals.validateCustomSoundWav(host.__internals.buildChimeWav('done')).ok, true, 'the built-in chime WAV also qualifies')
+})
+
+test('validateCustomSoundWav rejects non-PCM, wrong rates, channels, bit depth, long and large input', () => {
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ audioFormat: 3 })).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ sampleRate: 22050 })).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ channels: 3 })).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ bits: 8 })).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ seconds: 10.01 })).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(Buffer.alloc(1024 * 1024 + 1)).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(Buffer.from('not a wav')).ok, false)
+  assert.equal(host.__internals.validateCustomSoundWav(buildTestWav({ seconds: 10.01 })).reason, 'too-long')
+  assert.equal(host.__internals.validateCustomSoundWav(Buffer.alloc(1024 * 1024 + 1)).reason, 'too-large')
+})
+
+test('POST /dsh-ding/sound/custom stores a content-hashed copy under dshPath(data, dsh-ding, …)', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-custom-test-'))
+  try {
+    const dshPathCalls = []
+    const dshPath = (...segments) => { dshPathCalls.push(segments); return path.join(tmp, ...segments) }
+    const routes = mountHost({ dshPath })
+    const route = routes.find((r) => r.path === '/dsh-ding/sound/custom')
+    assert.ok(route, 'the custom sound route is mounted')
+    const wav = buildTestWav({ seconds: 0.2 })
+    const res = await callRoute(route, 'POST', JSON.stringify({ name: '我的铃声.wav', dataBase64: wav.toString('base64') }))
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    assert.equal(body.ok, true)
+    assert.equal(body.customSound.name, '我的铃声.wav')
+    const { createHash } = await import('node:crypto')
+    const expected = 'dsh-ding-sound-' + createHash('sha256').update(wav).digest('hex') + '.wav'
+    assert.equal(body.customSound.file, expected)
+    assert.deepEqual(dshPathCalls[0], ['data', 'dsh-ding', 'sounds'])
+    const stored = path.join(tmp, 'data', 'dsh-ding', 'sounds', expected)
+    assert.equal(fs.existsSync(stored), true)
+    assert.deepEqual(fs.readFileSync(stored), wav)
+    const get = await callRoute({ ...route, path: '/dsh-ding/sound/custom?file=' + encodeURIComponent(expected) }, 'GET')
+    assert.equal(get.status, 200)
+    assert.match(String(get.headers['content-type']), /audio\/wav/)
+    assert.equal(Number(get.headers['content-length']), wav.length)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('the custom sound upload rejects wrong extensions, malformed WAVs and oversized files without writing', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-custom-test-'))
+  try {
+    const route = mountHost({ dshPath: (...segments) => path.join(tmp, ...segments) }).find((r) => r.path === '/dsh-ding/sound/custom')
+    const wav = buildTestWav({ seconds: 0.1 })
+    const text = await callRoute(route, 'POST', JSON.stringify({ name: 'sound.mp3', dataBase64: wav.toString('base64') }))
+    assert.equal(text.status, 400)
+    assert.equal(JSON.parse(text.body).reason, 'not-wav')
+    const bad = await callRoute(route, 'POST', JSON.stringify({ name: 'bad.wav', dataBase64: Buffer.from('nope').toString('base64') }))
+    assert.equal(bad.status, 400)
+    assert.equal(JSON.parse(bad.body).error, 'invalid')
+    const huge = await callRoute(route, 'POST', JSON.stringify({ name: 'huge.wav', dataBase64: Buffer.alloc(1024 * 1024 + 1).toString('base64') }))
+    assert.equal(huge.status, 400)
+    assert.equal(JSON.parse(huge.body).reason, 'too-large')
+    assert.equal(fs.existsSync(path.join(tmp, 'data')), false, 'a refused upload writes nothing')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('replacing or clearing customSound deletes the old copy from the data directory', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-custom-test-'))
+  try {
+    const oldFile = path.join(tmp, 'old.wav')
+    fs.writeFileSync(oldFile, Buffer.from('old'))
+    const domain = makeSettingsDomain({
+      settings: { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'old.wav', file: 'old.wav' } },
+      revision: 1,
+    })
+    const route = settingsRouteFor(domain, { soundDir: () => tmp })
+    const cleared = await callRoute(route, 'POST', JSON.stringify({ settings: host.__internals.DEFAULT_SETTINGS, baseRevision: 1 }))
+    assert.equal(cleared.status, 200)
+    assert.equal(fs.existsSync(oldFile), false, 'clearing deletes the old copy')
+
+    const oldFile2 = path.join(tmp, 'old2.wav')
+    fs.writeFileSync(oldFile2, Buffer.from('old2'))
+    domain.setDocument({ settings: { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'old2.wav', file: 'old2.wav' } }, revision: 2 })
+    const replaced = await callRoute(
+      route,
+      'POST',
+      JSON.stringify({ settings: { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'new.wav', file: 'new.wav' } }, baseRevision: 2 }),
+    )
+    assert.equal(replaced.status, 200)
+    assert.equal(fs.existsSync(oldFile2), false, 'replacing deletes the old copy')
+    assert.equal(JSON.parse(replaced.body).settings.customSound.file, 'new.wav')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('the sound route rejects an out-of-range volume or an unsafe custom sound name', async () => {
+  const sound = mountHost().find((r) => r.path === '/dsh-ding/sound')
+  const badVolume = await callRoute(sound, 'POST', JSON.stringify({ kind: 'done', volume: 101 }))
+  assert.equal(badVolume.status, 400)
+  assert.equal(JSON.parse(badVolume.body).reason, 'invalid-volume')
+  const badName = await callRoute(sound, 'POST', JSON.stringify({ kind: 'done', customSound: '../evil.wav' }))
+  assert.equal(badName.status, 400)
+  assert.equal(JSON.parse(badName.body).reason, 'invalid-custom-sound')
+})
+
+test('buildChimeWav scales every sample by soundVolume and volume 0 is silent', () => {
+  const full = host.__internals.buildChimeWav('done', 100)
+  const half = host.__internals.buildChimeWav('done', 50)
+  const zero = host.__internals.buildChimeWav('done', 0)
+  const peak = (wav) => {
+    let p = 0
+    for (let i = 44; i + 1 < wav.length; i += 2) p = Math.max(p, Math.abs(wav.readInt16LE(i)))
+    return p
+  }
+  assert.ok(peak(full) > 1000)
+  assert.ok(Math.abs(peak(half) - peak(full) / 2) <= 2)
+  assert.equal(peak(zero), 0)
+})
+
+test('playChimeSound scales the built-in WAV by soundVolume on win32', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-test-'))
+  try {
+    const calls = []
+    const outcome = await host.playChimeSound('done', {
+      platform: 'win32',
+      cacheDir: tempRoot,
+      volume: 50,
+      winmm: { playSoundW: (pathBuf) => { calls.push(host.__internals.readUtf16(pathBuf)); return 1 } },
+    })
+    assert.equal(outcome.played, true)
+    assert.ok(calls[0].endsWith('dsh-ding-done-v1-vol50.wav'))
+    const wav = fs.readFileSync(calls[0])
+    let p = 0
+    for (let i = 44; i + 1 < wav.length; i += 2) p = Math.max(p, Math.abs(wav.readInt16LE(i)))
+    assert.ok(p < 3000 && p > 1000, 'the volume-50 WAV is a scaled copy')
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('macOS afplay receives -v derived from soundVolume', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-test-'))
+  try {
+    const afplayPath = path.join(tempRoot, 'afplay')
+    fs.writeFileSync(afplayPath, '')
+    const spawns = []
+    const spawn = (command, args, options) => {
+      spawns.push({ command, args, options })
+      return { on() {}, unref() {} }
+    }
+    const out = await host.playChimeSound('done', { platform: 'darwin', afplayPath, cacheDir: tempRoot, volume: 50, spawn })
+    assert.equal(out.played, true)
+    assert.equal(out.backend, 'afplay')
+    assert.deepEqual(spawns[0].args.slice(0, 2), ['-v', '0.5'])
+    assert.ok(spawns[0].args[2].endsWith('dsh-ding-done-v1-vol50.wav'))
+    await host.playChimeSound('done', { platform: 'darwin', afplayPath, cacheDir: tempRoot, volume: 100, spawn })
+    assert.deepEqual(spawns[1].args.slice(0, 2), ['-v', '1'])
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('playChimeSound plays a custom sound copy and scales it by volume on win32', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-test-'))
+  try {
+    const dataDir = path.join(tempRoot, 'data')
+    fs.mkdirSync(dataDir, { recursive: true })
+    const wav = buildTestWav({ seconds: 0.2 })
+    const file = 'dsh-ding-sound-test.wav'
+    fs.writeFileSync(path.join(dataDir, file), wav)
+    const calls = []
+    const winmm = { playSoundW: (pathBuf) => { calls.push(host.__internals.readUtf16(pathBuf)); return 1 } }
+    const played = await host.playChimeSound('done', { platform: 'win32', cacheDir: tempRoot, dataDir, volume: 100, customSound: { name: 'x.wav', file }, winmm })
+    assert.equal(played.played, true)
+    assert.equal(calls[0], path.join(dataDir, file), 'volume 100 plays the original copy in place')
+    const half = await host.playChimeSound('done', { platform: 'win32', cacheDir: tempRoot, dataDir, volume: 50, customSound: { name: 'x.wav', file }, winmm })
+    assert.equal(half.played, true)
+    assert.notEqual(calls[1], calls[0])
+    assert.ok(calls[1].includes('dsh-ding-custom-50-'))
+    let p = 0
+    const scaled = fs.readFileSync(calls[1])
+    for (let i = 44; i + 1 < scaled.length; i += 2) p = Math.max(p, Math.abs(scaled.readInt16LE(i)))
+    assert.equal(p, 500)
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+
+
+
+
+test('the sound route passes volume and customSound from the settings domain to the player', async () => {
+  const domain = makeSettingsDomain({
+    settings: { ...host.__internals.DEFAULT_SETTINGS, soundVolume: 30, customSound: { name: 'x.wav', file: 'dsh-ding-sound-abc.wav' } },
+    revision: 1,
+  })
+  const played = []
+  const route = {
+    path: '/dsh-ding/sound',
+    handler: (request, response) =>
+      host.__internals.handleSound(() => null, request, response, {
+        domain,
+        soundDir: () => path.join(os.tmpdir(), 'dsh-ding-noop'),
+        play: async (kind, deps) => { played.push({ kind, deps }); return { played: true, backend: 'winmm', reason: 'played' } },
+      }),
+  }
+  const res = await callRoute(route, 'POST', JSON.stringify({ kind: 'ask' }))
+  assert.equal(res.status, 200)
+  assert.equal(played.length, 1)
+  assert.equal(played[0].kind, 'ask')
+  assert.equal(played[0].deps.volume, 30)
+  assert.deepEqual(played[0].deps.customSound, { name: 'x.wav', file: 'dsh-ding-sound-abc.wav' })
+  const res2 = await callRoute(route, 'POST', JSON.stringify({ kind: 'done', volume: 7, customSound: null }))
+  assert.equal(res2.status, 200)
+  assert.equal(played[1].deps.volume, 7)
+  assert.equal(played[1].deps.customSound, null)
 })

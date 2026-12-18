@@ -1088,3 +1088,30 @@ test('apply() survives a rejected storageDomain.open and the settings route repo
     console.warn = originalWarn
   }
 })
+
+
+test('the settings defaults include the three event switches at true', () => {
+  const defaults = host.__internals.DEFAULT_SETTINGS
+  assert.equal(defaults.approval, true)
+  assert.equal(defaults['plan-review'], true)
+  assert.equal(defaults.question, true)
+  assert.equal(typeof defaults.approval, 'boolean')
+  assert.equal(typeof defaults['plan-review'], 'boolean')
+  assert.equal(typeof defaults.question, 'boolean')
+})
+
+test('normalizeSettings accepts the three event switches and rejects non-boolean values', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  const next = host.__internals.normalizeSettings({ ...base, approval: false, 'plan-review': false, question: false })
+  assert.equal(next.approval, false)
+  assert.equal(next['plan-review'], false)
+  assert.equal(next.question, false)
+  const filled = host.__internals.normalizeSettings({})
+  assert.equal(filled.approval, true, 'a missing event switch defaults to true')
+  assert.equal(filled['plan-review'], true)
+  assert.equal(filled.question, true)
+  for (const value of [1, 'true', null]) {
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, approval: value }), /invalid settings value: approval/)
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, question: value }), /invalid settings value: question/)
+  }
+})

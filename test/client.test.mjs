@@ -366,6 +366,29 @@ test('changing the log-retention window syncs the host settings including it', a
   }
 })
 
+/* ── approval reminder: kind + key signature, copy and event switches ── */
+
+test('an approval pending interaction pops an approval toast with the default copy', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: 'a1', kind: 'approval', toolName: 'Bash' }, completionUnread: false }]]))
+  const toasts = face.hooks.toasts.getSnapshot()
+  assert.equal(toasts.length, 1)
+  assert.equal(toasts[0].kind, 'approval')
+  const tree = renderTree(h.entry('shell.overlay').Component({ useToasts: (sel) => sel(toasts) }))
+  const nodes = collectNodes(tree)
+  const badge = nodes.find((n) => n.props?.className === 'ding-badge')
+  const msg = nodes.find((n) => n.props?.className === 'ding-msg')
+  assert.equal(badge.children.join(''), '等你审批')
+  assert.equal(msg.children.join(''), 'Bash 请求你的批准')
+  assert.equal(toasts[0].title, 's1')
+})
+
+
 test('the console preview hook pops a toast on demand', () => {
   const mod = loadBundle()
   const h = makeCtx()
@@ -1092,6 +1115,9 @@ const SETTINGS_DEFAULTS = {
   durationMs: 8000,
   debug: false,
   retentionDays: 7,
+  approval: true,
+  'plan-review': true,
+  question: true,
 }
 
 function settingsHttp(status, body) {
@@ -1507,5 +1533,368 @@ test('setSetting still persists to localStorage when the host is unavailable', a
     restoreLoc()
     globalThis.fetch = prevFetch
     storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+
+function approvalStatus(overrides = {}) {
+  return {
+    running: true,
+    pendingInteraction: Object.assign({ key: 'a1', kind: 'approval', toolName: 'Bash' }, overrides),
+    completionUnread: false,
+  }
+}
+
+test('an approval toast carries alert role, its own data-kind and the ask amber styling', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', approvalStatus()]]))
+  const toasts = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot()
+  const nodes = collectNodes(renderTree(h.entry('shell.overlay').Component({ useToasts: (sel) => sel(toasts) })))
+  const card = nodes.find((n) => typeof n.props?.className === 'string' && n.props.className.includes('ding-toast'))
+  assert.equal(card.props['data-kind'], 'approval')
+  assert.equal(card.props.role, 'alert')
+  assert.match(mod.__internals.CSS, /\.ding-toast\[data-kind=approval\]\{border-color:var\(--dsw-alias-state-warn-secondary\);\}/)
+  assert.match(mod.__internals.CSS, /\.ding-toast\[data-kind=approval\] \.ding-dot\{background:var\(--dsw-alias-state-warn-primary\);\}/)
+})
+
+test('the approval toast lingers ten minutes while its native notification follows durationMs', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  assert.equal(mod.__internals.toastLingerMs('approval'), 600000, 'the in-app approval toast keeps the ask ten-minute linger')
+  assert.equal(mod.__internals.toastLingerMs('done'), 8000)
+  assert.equal(mod.__internals.nativeLifetimeMs('approval'), 8000)
+  face.setSetting('durationMs', 4000)
+  assert.equal(mod.__internals.toastLingerMs('approval'), 600000, 'durationMs must not shorten the approval toast')
+  assert.equal(mod.__internals.nativeLifetimeMs('approval'), 4000, 'the OS card follows the existing durationMs rule')
+})
+
+test('a vanished approval pending interaction retracts its toast at once', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', approvalStatus()]]))
+  assert.equal(face.hooks.toasts.getSnapshot().filter((t) => t.kind === 'approval' && !t.leaving).length, 1)
+  h.setStatus(new Map([['s1', RUNNING]]))
+  assert.equal(face.hooks.toasts.getSnapshot().filter((t) => t.kind === 'approval' && !t.leaving).length, 0, 'pending gone means the approval toast is gone')
+})
+
+test('a new approval key is a new reminder that replaces the older approval toast', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', approvalStatus({ key: 'a1', toolName: 'Bash' })]]))
+  const first = face.hooks.toasts.getSnapshot().find((t) => t.kind === 'approval' && !t.leaving)
+  h.setStatus(new Map([['s1', approvalStatus({ key: 'a2', toolName: 'Read' })]]))
+  const live = face.hooks.toasts.getSnapshot().filter((t) => t.kind === 'approval' && !t.leaving)
+  assert.equal(live.length, 1, 'one live approval toast per (session, kind)')
+  assert.notEqual(live[0].key, first.key, 'a new key is a fresh announcement')
+  assert.equal(live[0].detail.toolName, 'Read')
+  assert.match(live[0].key, /#2$/)
+})
+
+test('a higher-priority question replaces the approval toast and does not bring it back', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', approvalStatus()]]))
+  h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: 'q2', kind: 'question' }, completionUnread: false }]]))
+  let snapshot = face.hooks.toasts.getSnapshot()
+  assert.equal(snapshot.filter((t) => t.kind === 'approval' && !t.leaving).length, 0, 'the covered approval toast is retracted')
+  assert.equal(snapshot.filter((t) => t.kind === 'ask' && !t.leaving).length, 1, 'the question takes the slot')
+  h.setStatus(new Map([['s1', RUNNING]]))
+  snapshot = face.hooks.toasts.getSnapshot()
+  assert.equal(snapshot.filter((t) => t.kind === 'approval' && !t.leaving).length, 0, 'the displaced approval is not re-announced')
+})
+
+test('an AskUserQuestionIntent kind approval question is not an approval reminder', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: 'q1', kind: 'question', questions: [{ intent: { kind: 'approval' } }] }, completionUnread: false }]]))
+  const live = face.hooks.toasts.getSnapshot().filter((t) => !t.leaving)
+  assert.equal(live.length, 1)
+  assert.equal(live[0].kind, 'ask', 'a question intent named approval is still a question, not PendingApproval')
+})
+
+test('plan-review and question pending slots never produce an approval reminder', () => {
+  for (const kind of ['plan-review', 'question']) {
+    storage.delete('dsh-ding.settings.v1')
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: kind + '-1', kind }, completionUnread: false }]]))
+    const live = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().filter((t) => !t.leaving)
+    assert.equal(live.length, 1, 'the visible slot gets its own waiting reminder for ' + kind)
+    assert.equal(live[0].kind, 'ask', kind + ' is not an approval reminder')
+  }
+})
+
+test('approval message includes toolName and prefers the localized displayReason over reason', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const c = mod.__internals.copy()
+  const message = mod.__internals.approvalMessage({
+    toolName: 'Bash',
+    displayReason: { 'zh-CN': '要删除临时文件', en: 'Delete temp file' },
+    reason: 'raw audit reason',
+  }, c)
+  assert.ok(message.includes('Bash'))
+  assert.ok(message.includes('要删除临时文件'))
+  assert.equal(message.includes('raw audit reason'), false, 'displayReason wins; reason is not shown alongside')
+  assert.equal(message, 'Bash 请求你的批准：要删除临时文件')
+})
+
+test('approval displayReason follows the UI locale and falls back to en', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousNavigator = globalThis.navigator
+  globalThis.navigator = { language: 'en-US' }
+  try {
+    const mod = loadBundle()
+    const message = mod.__internals.approvalMessage({
+      toolName: 'Bash',
+      displayReason: { 'zh-CN': '要删除临时文件', en: 'Delete temp file' },
+    }, mod.__internals.copy())
+    assert.equal(message, 'Bash is requesting your approval: Delete temp file')
+    // A locale without its own entry falls back to the required en text.
+    const fallback = mod.__internals.approvalMessage({ toolName: 'Bash', displayReason: { en: 'Delete temp file' } }, mod.__internals.copy())
+    assert.equal(fallback, 'Bash is requesting your approval: Delete temp file')
+  } finally {
+    globalThis.navigator = previousNavigator
+  }
+})
+
+test('approval message falls back from displayReason to reason and then to the bare toolName', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const c = mod.__internals.copy()
+  assert.equal(mod.__internals.approvalMessage({ toolName: 'Bash', reason: '  line one\nline two  ' }, c), 'Bash 请求你的批准：line one line two')
+  assert.equal(mod.__internals.approvalMessage({ toolName: 'Bash' }, c), 'Bash 请求你的批准')
+})
+
+test('approval message is single-lined plain text capped at 200 code points', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const c = mod.__internals.copy()
+  const long = mod.__internals.approvalMessage({ toolName: 'Bash', reason: '第一行\n第二行 ' + '要'.repeat(300) + '😀' }, c)
+  assert.equal(long.includes('\n'), false, 'newlines collapse to one line')
+  assert.equal(Array.from(long).length, 200, 'the cap counts Unicode code points, not UTF-16 units')
+  assert.equal(long.endsWith('…'), true)
+  assert.equal(long.includes('😀'), false, 'a surrogate pair is never split')
+  assert.equal(mod.__internals.approvalMessage({ toolName: 'Bash', reason: 'a\r\nb' }, c), 'Bash 请求你的批准：a b')
+})
+
+test('the three event switches are boolean settings that default to true', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section').options.inject().hooks.settings.getSnapshot()
+  assert.equal(settings.approval, true)
+  assert.equal(settings['plan-review'], true)
+  assert.equal(settings.question, true)
+})
+
+test('eventDisplayName returns the approval event display name 审批提醒', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  assert.equal(mod.__internals.eventDisplayName('approval'), '审批提醒')
+  assert.equal(mod.__internals.eventDisplayName('done'), '任务结束')
+  assert.equal(mod.__internals.eventDisplayName('plan-review'), '计划评审')
+  assert.equal(mod.__internals.eventDisplayName('question'), '提问')
+  assert.equal(mod.__internals.eventDisplayName('longtask'), '长任务运行中')
+})
+
+
+test('turning off the approval event switch stops the whole approval announcement', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousAudio = globalThis.window.AudioContext
+  const previousHasFocus = globalThis.document.hasFocus
+  const previousNotification = globalThis.Notification
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  let notificationCalls = 0
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.document.hasFocus = () => false
+  globalThis.Notification = class FakeNotification {
+    static permission = 'granted'
+    constructor() { notificationCalls += 1 }
+    close() {}
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('approval', false)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', approvalStatus()]]))
+    assert.equal(h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().length, 0, 'no toast for a disabled approval event')
+    assert.equal(instances.length, 0, 'no chime for a disabled approval event')
+    assert.equal(notificationCalls, 0, 'no system notification for a disabled approval event')
+    assert.equal(mod.__internals.liveHostToasts.size, 0)
+  } finally {
+    globalThis.window.AudioContext = previousAudio
+    globalThis.document.hasFocus = previousHasFocus
+    globalThis.Notification = previousNotification
+  }
+})
+
+test('turning off the plan-review event switch stops plan-review reminders only', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  const toasts = h.entry('shell.overlay').options.inject().hooks.toasts
+  face.setSetting('plan-review', false)
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: 'p1', kind: 'plan-review' }, completionUnread: false }]]))
+  assert.equal(toasts.getSnapshot().filter((t) => !t.leaving).length, 0)
+  h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: 'q1', kind: 'question' }, completionUnread: false }]]))
+  assert.equal(toasts.getSnapshot().filter((t) => t.kind === 'ask' && !t.leaving).length, 1, 'the question event is unaffected')
+})
+
+test('turning off the question event switch stops question reminders only', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  const toasts = h.entry('shell.overlay').options.inject().hooks.toasts
+  face.setSetting('question', false)
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', { running: true, pendingInteraction: { key: 'q1', kind: 'question' }, completionUnread: false }]]))
+  assert.equal(toasts.getSnapshot().filter((t) => !t.leaving).length, 0)
+  h.setStatus(new Map([['s1', approvalStatus({ key: 'a1' })]]))
+  assert.equal(toasts.getSnapshot().filter((t) => t.kind === 'approval' && !t.leaving).length, 1, 'the approval event is unaffected')
+})
+
+test('channel switches still gate approval reminders on top of the event switch', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousAudio = globalThis.window.AudioContext
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  globalThis.window.AudioContext = FakeAudioContext
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    const toasts = h.entry('shell.overlay').options.inject().hooks.toasts
+    face.setSetting('toast', false)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', approvalStatus()]]))
+    assert.equal(toasts.getSnapshot().filter((t) => t.kind === 'approval').length, 0, 'toast channel off: no toast')
+    assert.equal(instances.length, 1, 'the chime channel is still allowed')
+    h.setStatus(new Map([['s1', RUNNING]]))
+    face.setSetting('toast', true)
+    face.setSetting('sound', false)
+    h.setStatus(new Map([['s1', approvalStatus({ key: 'a2' })]]))
+    assert.equal(toasts.getSnapshot().filter((t) => t.kind === 'approval' && !t.leaving).length, 1, 'toast channel on: the toast returns')
+    assert.equal(instances.length, 1, 'sound channel off: no second audio context')
+  } finally {
+    globalThis.window.AudioContext = previousAudio
+  }
+})
+
+test('the settings events screen offers the three event switches, all on, and no long-task row', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (k, v) => calls.push([k, v]),
+    previewNative: () => {},
+    initialCategory: 'events',
+  }))
+  const nodes = collectNodes(tree)
+  assert.equal(nodes.find((n) => n.props?.['data-panel'])?.props['data-panel'], 'events')
+  const switches = nodes.filter((n) => n.type === 'button' && n.props.role === 'switch')
+  assert.equal(switches.length, 3, 'only the three approval-slice event rows are present')
+  assert.deepEqual(switches.map((n) => n.props['aria-label']), ['审批提醒', '计划评审', '提问'])
+  assert.deepEqual(switches.map((n) => n.props['aria-checked']), ['true', 'true', 'true'])
+  switches.forEach((n) => n.props.onClick())
+  assert.deepEqual(calls, [['approval', false], ['plan-review', false], ['question', false]])
+  assert.equal(JSON.stringify(tree).includes('长任务运行中'), false, 'the long-task row is left for a later slice')
+})
+
+test('the settings overview counts the three real event switches as 3 / 3', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+  }))
+  const nodes = collectNodes(tree)
+  const stat = nodes.find((n) => n.props?.className === 'ding-stat-value' && (n.children || []).join('') === '3 / 3')
+  assert.ok(stat, 'all three event switches on: 3 / 3, not a made-up / 4')
+})
+
+
+test('an approval toast renders its detail from pendingInteraction fields', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', approvalStatus({ toolName: 'Bash', displayReason: { 'zh-CN': '要删除临时文件' }, reason: 'raw audit reason' })]]))
+  const toasts = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot()
+  const nodes = collectNodes(renderTree(h.entry('shell.overlay').Component({ useToasts: (sel) => sel(toasts) })))
+  const msg = nodes.find((n) => n.props?.className === 'ding-msg')
+  assert.equal(msg.children.join(''), 'Bash 请求你的批准：要删除临时文件')
+  assert.equal(toasts[0].detail.toolName, 'Bash')
+})
+
+test('the approval native notification uses the same badge and {toolName} message', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const calls = []
+  const previousNotification = globalThis.Notification
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.Notification = class FakeNotification {
+    static permission = 'granted'
+    constructor(title, options) { calls.push({ title, options }) }
+    close() {}
+  }
+  globalThis.document.hasFocus = () => false
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', approvalStatus({ toolName: 'Bash', reason: '清理临时文件' })]]))
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].options.body, '等你审批 — Bash 请求你的批准：清理临时文件')
+  } finally {
+    globalThis.Notification = previousNotification
+    globalThis.document.hasFocus = previousHasFocus
   }
 })

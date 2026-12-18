@@ -1,0 +1,37 @@
+# #21《设置导入导出》验收矩阵
+
+- 日期：2026-12-18
+- 实现提交：ticket/21-settings-io 本片提交（提交消息含 (#21)）
+- 基线：原 200 条测试全绿；本片新增 38 条自动测试（client 19 + host 19）；`npm test` 238/238（0 fail / 0 skipped）。
+- 说明：`总测试 ≥136` 是 #14 的六片合计目标（本片为最后一片，238 条）；本片按切片下限「新增 ≥8」已达到（38 条）。
+
+| 已拍板决策 | 自动测试（node:test 用例全名） | 手测 |
+|---|---|---|
+| #10-Q1 导出文件的格式与封套：单个 UTF-8 JSON 文件（.json，application/json），固定封套 format / formatVersion 1 / exportedAt（ISO 8601 UTC） / settings / customSoundFile；文件名 dsh-ding-settings-YYYYMMDD-HHmm.json（本地时间），2 空格缩进，不做 zip | GET /dsh-ding/settings/export returns the complete v1 envelope from the current snapshot；settingsExportFileName uses the local-time dsh-ding-settings-YYYYMMDD-HHmm.json name；the export button fetches the host export envelope and downloads a 2-space JSON blob through an anchor | H6 |
+| #10-Q2 导出范围：dsh_ding_settings 当前 global 的整份快照全量导出（所有设置键，含后续新增），不筛「只导非默认」；不导出 revision、storage unit 壳、宿主路径、日志；exportedAt 只作记录 | GET /dsh-ding/settings/export returns the complete v1 envelope from the current snapshot；an export envelope round-trips through import to exactly the same settings；settingsDiffSummary counts every default settings key and how many differ | 自动 |
+| #10-Q3 自定义铃声文件：customSoundFile.dataBase64 内嵌（带 name 原显示名），customSound 为 null 时 customSoundFile: null；导入按 #5 按内容 hash 命名写回并还原 customSound，旧副本清理；导出副本丢失直接报错；导入 customSound 非 null 而 customSoundFile 缺失或解码失败 → 整个文件判无效 | the export envelope embeds the custom sound file as base64 with its original display name；the export route fails when the custom sound copy is missing；import rejects a non-null customSound without a usable customSoundFile；import writes a content-hash custom sound copy, restores customSound and deletes the old copy；validateSettingsImportDocument accepts an embedded custom sound file and rejects a missing or broken one | 自动 |
+| #10-Q4 导入语义：整份覆盖（replace）——缺的已知键按默认补、不保留当前值、不合并；确认框给差异摘要（N 项中 M 项不同）；同一文件重复结果相同 | POST /dsh-ding/settings/import replaces the whole document and bumps the revision；importing the same file twice gives the same settings；import fills missing known settings keys with defaults instead of keeping the current values；a valid import file opens a confirm dialog with the N 项中 M 项不同 diff summary and only confirming posts it；settingsDiffSummary counts every default settings key and how many differ | 自动 |
+| #10-Q5 校验：严格整份校验，任何一处不过整个拒绝、当前设置一字不改并指出第一处字段路径与原因；未知字段拒；已知键类型/范围不合法拒（与保存同一套校验）；缺已知设置键用默认值补齐 | import rejects unknown fields and names the first offending path；import rejects invalid value types and ranges with the field path, changing nothing；validateSettingsImportDocument rejects unknown fields and invalid values with the first field path；validateSettingsImportDocument accepts a valid v1 envelope and fills missing known keys with defaults | 自动 |
+| #10-Q6 版本：只认 format === "dsh-ding-settings" 且 formatVersion === 1；format 不对→「不是 dsh-ding 的设置文件」；formatVersion 缺失或非 1→无效；>1→「文件来自更新版本的 dsh-ding，请升级后再导入」 | import rejects a wrong format, a missing formatVersion and a newer version with their own messages；validateSettingsImportDocument rejects wrong format, missing version and newer version with the required messages；an import file for a newer version or wrong format is rejected with its own message in place | 自动 |
+| #10-Q7 入口：设置页最底端独立小区块「导入 / 导出设置」（上方分隔线）：一行说明 + 两个并排按钮「导出设置」「导入设置…」；不放顶部，不另开菜单 | the settings page has the io panel and the bottom 导入 / 导出设置 entry with both buttons | H6 |
+| #10-Q8 下载：纯客户端 Blob URL + <a download>（临时 anchor click，随后 revokeObjectURL），文件名同上；不用 showSaveFilePicker，不弹宿主保存框 | the export button fetches the host export envelope and downloads a 2-space JSON blob through an anchor；settingsExportFileName uses the local-time dsh-ding-settings-YYYYMMDD-HHmm.json name | 自动 |
+| #10-Q9 宿主协议：GET /dsh-ding/settings/export → 200 application/json; charset=utf-8 完整封套；POST /dsh-ding/settings/import body {document, baseRevision} → 200 {ok:true,settings,revision} / 400 invalid / 409 stale / 405 / 503 / 413；宿主一次完成全部校验与原子落盘（校验→写铃声副本→global.set）；readBoundedBody 自读上限 4 MiB | GET /dsh-ding/settings/export returns the complete v1 envelope from the current snapshot；the export route answers only GET, reports 503 without a domain and honours the connection fence；POST /dsh-ding/settings/import replaces the whole document and bumps the revision；import answers 409 with the current document when baseRevision is stale and writes nothing；import returns 413 for a body over 4 MiB；import rejects malformed JSON and a missing or bad baseRevision with 400 invalid；the import route answers only POST, reports 503 without a domain and honours the connection fence；import rolls back the new sound copy when global.set fails；the settings export format constants and import validators are exported for the routes | 自动 |
+| #10-Q10 确认与提示：<input type=file accept=".json,application/json"> → 读文本、JSON.parse、校验 → 确认框（N 项中 M 项不同）→ 确认才 POST，取消不动；失败一律不改设置，错误就地显示在按钮旁（role="alert"），逐因给文案（不是 JSON / 不是 dsh-ding 的设置文件 / 版本较新请升级 / 第 X 项不合法 / 别处改过已刷新 / 无法读取文件）；成功显示「已导入设置」并刷新预览 | the settings import file input accepts .json,application/json；an unreadable or non-JSON import file reports a role=alert error in place without posting；an import file for a newer version or wrong format is rejected with its own message in place；a valid import file opens a confirm dialog with the N 项中 M 项不同 diff summary and only confirming posts it；cancelling the import confirmation sends nothing and leaves the settings alone；a stale import (409) adopts the refreshed host document and shows the stale message；an invalid import answer (400) shows its reason inline and leaves settings unchanged；an import file over 4 MiB is rejected in place without reading | 自动 |
+| #10-Q11 localStorage 降级态：也支持导出 / 导入——导出读内存 settingsState 拼同样封套，导入同格式校验后写回 localStorage，同确认与报错；宿主恢复后以宿主为准 | a host-unavailable export builds the same envelope from the in-memory settings state；the localStorage fallback import validates, writes localStorage and reports success；a 503 import answer falls back to the localStorage import path | 自动 |
+| #12 定版·导入 / 导出屏：左栏「导入 / 导出」分类为真实面板（导出设置、导入设置…两个按钮）；设置页最底端「导入 / 导出设置」独立区块（上方分隔线） | the settings page has the io panel and the bottom 导入 / 导出设置 entry with both buttons；the settings import file input accepts .json,application/json | H6 |
+| #14-Q3 设置页随切片补「导入 / 导出」屏（不增删或挪动其它分区与控件） | the settings page has the io panel and the bottom 导入 / 导出设置 entry with both buttons | H6 |
+| #14-Q4 最低测试条数：本片新增 ≥8 | 本片新增 38 条（≥8），原 200 条全绿：238/238 pass, 0 fail, 0 skipped | — |
+| #14-Q8 回归红线：原 200 条不删不 skip，0 fail | npm test 238/238，0 fail / 0 skipped；原 200 条测试名全在 | — |
+| #14-Q9 切片 DoD 五条硬门 | 见本表、提交记录；README / INSTALL 同 PR 更新；无新依赖、零构建纯 JS | — |
+| #14-Q10 README / INSTALL 同 PR 回写 | README 行为/设置/测试「共 238 项测试」；INSTALL「pass 238」已改；README 设置段、路由段与 INSTALL 的导入导出说明已补 | — |
+
+## 旧断言 → 新断言 → 对应决策
+
+| 旧测试/夹具（同名保留） | 旧断言 → 新断言 | 对应决策 |
+|---|---|---|
+| apply() mounts the focus, sound, debug, notification and dismissal routes without replacing anything（test/host.test.mjs，同名保留） | routes.length 7 → 9，并加入 /dsh-ding/settings/export 与 /dsh-ding/settings/import 两条 exact / handler 断言 | #10-Q9（新增两条导入导出路由） |
+| test/host.test.mjs 的 invalid-value 循环用例（同名保留） | 循环追加 templates.done.title = '{bogus}' → 期望 400 | #10-Q5（未知变量与保存同一套校验） |
+
+## 手测（H6 导入 / 导出部分）
+
+未在本环境启动真实 DSH GUI 做真机手测；等价自动覆盖见上表。H6 的「设置页七类逐屏对照 #12 变体 B 原型」与导入导出屏由复核人按 #14-Q7 复核。导出→改设置→导入往返、错误文件就地报错、localStorage 降级态可导入导出已由自动测试覆盖（the export button fetches...、a valid import file opens a confirm dialog...、an unreadable...、the localStorage fallback import...）。

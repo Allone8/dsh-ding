@@ -701,13 +701,14 @@ function makeFakeAudioContextClass({ initialState = 'running', resumeAsync = fal
       return osc
     }
     createGain() {
-      return {
-        gain: {
-          setValueAtTime() {},
-          exponentialRampToValueAtTime() {},
-        },
-        connect() {},
+      const gain = {
+        value: 0,
+        setValueAtTime() {},
+        exponentialRampToValueAtTime(v) { (gain.ramps || (gain.ramps = [])).push(v) },
       }
+      const node = { gain, connect() {} }
+      ;(this.gains || (this.gains = [])).push(node)
+      return node
     }
   }
   return { FakeAudioContext, instances }
@@ -1129,6 +1130,8 @@ const SETTINGS_DEFAULTS = {
   longtask: true,
   longtaskThresholdMs: 600000,
   templates: BLANK_TEMPLATES,
+  soundVolume: 100,
+  customSound: null,
 }
 
 function settingsHttp(status, body) {
@@ -2862,5 +2865,478 @@ test('template text is one shared string across locales while a blank fallback f
     assert.equal(mod.__internals.renderNotification('done', 's1', undefined, mod.__internals.copy()).body, 'This run has ended — come see the results', 'blank falls back to the en COPY')
   } finally {
     globalThis.navigator = previousNavigator
+  }
+})
+
+
+/* ── #20 custom sound & volume ─────────────────────────────────────────── */
+
+function makeClientWav({ sampleRate = 44100, channels = 1, bits = 16, audioFormat = 1, seconds = 0.05 } = {}) {
+  const blockAlign = (channels * bits) / 8
+  const dataBytes = Math.floor(sampleRate * seconds) * blockAlign
+  const wav = Buffer.alloc(44 + dataBytes)
+  wav.write('RIFF', 0, 'ascii')
+  wav.writeUInt32LE(36 + dataBytes, 4)
+  wav.write('WAVE', 8, 'ascii')
+  wav.write('fmt ', 12, 'ascii')
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(audioFormat, 20)
+  wav.writeUInt16LE(channels, 22)
+  wav.writeUInt32LE(sampleRate, 24)
+  wav.writeUInt32LE(sampleRate * blockAlign, 28)
+  wav.writeUInt16LE(blockAlign, 32)
+  wav.writeUInt16LE(bits, 34)
+  wav.write('data', 36, 'ascii')
+  wav.writeUInt32LE(dataBytes, 40)
+  wav.fill(0x0a, 44)
+  return wav
+}
+
+test('the client settings defaults include soundVolume 100 and customSound null', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const snapshot = h.entry('settings.section').options.inject().hooks.settings.getSnapshot()
+  assert.equal(snapshot.soundVolume, 100)
+  assert.equal(snapshot.customSound, null)
+  const soundKeys = Object.keys(snapshot).filter((key) => /sound/i.test(key)).sort()
+  assert.deepEqual(soundKeys, ['customSound', 'sound', 'soundVolume'], 'one global custom sound, no per-event sound settings')
+})
+
+test('normalizeRemoteSettings validates soundVolume and customSound and falls back to defaults', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const normalized = mod.__internals.normalizeRemoteSettings({ ...SETTINGS_DEFAULTS, soundVolume: 999, customSound: ['x'] })
+  assert.equal(normalized.soundVolume, 100)
+  assert.equal(normalized.customSound, null)
+  const good = mod.__internals.normalizeRemoteSettings({ ...SETTINGS_DEFAULTS, soundVolume: 30, customSound: { name: 'a.wav', file: 'abcd.wav' } })
+  assert.equal(good.soundVolume, 30)
+  assert.deepEqual(good.customSound, { name: 'a.wav', file: 'abcd.wav' })
+})
+
+test('setSetting accepts soundVolume 0-100 and rejects out-of-range values', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  face.setSetting('soundVolume', 42)
+  assert.equal(face.hooks.settings.getSnapshot().soundVolume, 42)
+  face.setSetting('soundVolume', 0)
+  assert.equal(face.hooks.settings.getSnapshot().soundVolume, 0)
+  face.setSetting('soundVolume', 100)
+  assert.equal(face.hooks.settings.getSnapshot().soundVolume, 100)
+  face.setSetting('soundVolume', 101)
+  face.setSetting('soundVolume', -1)
+  face.setSetting('soundVolume', 1.5)
+  face.setSetting('soundVolume', '50')
+  assert.equal(face.hooks.settings.getSnapshot().soundVolume, 100)
+})
+
+test('setSetting accepts customSound null or a name-file object and rejects malformed values', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  face.setSetting('customSound', { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+  assert.deepEqual(face.hooks.settings.getSnapshot().customSound, { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+  face.setSetting('customSound', null)
+  assert.equal(face.hooks.settings.getSnapshot().customSound, null)
+  for (const value of ['x.wav', [], {}, { name: '', file: 'a.wav' }, { name: 'x.wav', file: '../evil.wav' }, { name: 'x.wav', file: 'a.txt' }]) {
+    face.setSetting('customSound', value)
+    assert.equal(face.hooks.settings.getSnapshot().customSound, null)
+  }
+})
+
+test('the settings sound screen shows the volume slider, numeric value, preview and custom sound controls', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const render = () => renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+    initialCategory: 'sound',
+  }))
+  let tree = render()
+  let nodes = collectNodes(tree)
+  assert.equal(nodes.find((n) => n.props?.['data-panel'] === 'sound')?.props['data-panel'], 'sound', 'the sound panel is active')
+  assert.ok(JSON.stringify(tree).includes('未选择'))
+  assert.ok(JSON.stringify(tree).includes('选择 WAV 文件…'))
+  assert.ok(JSON.stringify(tree).includes('恢复默认'))
+  assert.ok(JSON.stringify(tree).includes('.wav · 16-bit PCM · 44.1/48 kHz · 单/双声道 · ≤ 1 MB · ≤ 10 秒'))
+  assert.ok(JSON.stringify(tree).includes('Windows / macOS 桌面端完整'))
+  assert.ok(JSON.stringify(tree).includes('WebAudio'))
+  face.setSetting('soundVolume', 42)
+  face.setSetting('customSound', { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+  tree = render()
+  nodes = collectNodes(tree)
+  const slider = nodes.find((n) => n.type === 'input' && n.props.type === 'range')
+  assert.ok(slider, 'a range slider exists')
+  assert.equal(slider.props.min, '0')
+  assert.equal(slider.props.max, '100')
+  assert.equal(slider.props.step, '1')
+  assert.equal(slider.props.value, '42')
+  assert.ok(JSON.stringify(tree).includes('42'))
+  assert.ok(nodes.some((n) => n.type === 'button' && n.children.join('') === '试听'))
+  const fileInput = nodes.find((n) => n.type === 'input' && n.props.type === 'file')
+  assert.ok(fileInput)
+  assert.match(fileInput.props.accept, /\.wav/)
+  assert.ok(JSON.stringify(tree).includes('我的铃声.wav'))
+})
+
+test('the volume slider writes soundVolume and the overview reflects the volume', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (name, value) => calls.push([name, value]),
+    previewNative: () => {},
+    initialCategory: 'sound',
+  }))
+  const slider = collectNodes(tree).find((n) => n.type === 'input' && n.props.type === 'range')
+  slider.props.onChange({ target: { value: '37' } })
+  assert.deepEqual(calls, [['soundVolume', 37]])
+  calls.length = 0
+  slider.props.onChange({ target: { value: '101' } })
+  assert.deepEqual(calls, [], 'out-of-range slider values are ignored')
+  face.setSetting('soundVolume', 37)
+  face.setSetting('customSound', { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+  const values = collectNodes(renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+  }))).filter((n) => n.props?.className === 'ding-stat-value').map((n) => n.children.join(''))
+  assert.ok(values.includes('37'))
+  assert.ok(values.includes('我的铃声.wav'))
+})
+
+test('the settings sound screen restore default clears customSound', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  face.setSetting('customSound', { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (name, value) => calls.push([name, value]),
+    previewNative: () => {},
+    initialCategory: 'sound',
+  }))
+  const button = collectNodes(tree).find((n) => n.type === 'button' && n.children.join('') === '恢复默认')
+  assert.ok(button, 'the restore-default button exists')
+  button.props.onClick()
+  assert.deepEqual(calls, [['customSound', null]])
+})
+
+test('the preview button plays the current sound at the current volume through the host sound route without a toast', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const fetches = []
+  const previousFetch = globalThis.fetch
+  const previousLocation = globalThis.window.location
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('soundVolume', 50)
+    face.setSetting('customSound', { name: 'x.wav', file: 'dsh-ding-sound-abc.wav' })
+    await settleAsync(4)
+    fetches.length = 0
+    const success = face.previewSound()
+    assert.equal(success, undefined)
+    await settleAsync(4)
+    const soundCalls = fetches.filter((entry) => entry.input === '/dsh-ding/sound')
+    assert.equal(soundCalls.length, 1)
+    assert.deepEqual(JSON.parse(soundCalls[0].init.body), { kind: 'done', volume: 50, customSound: 'dsh-ding-sound-abc.wav' })
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/notify').length, 0, 'preview never raises a notification')
+    assert.equal(face.hooks.toasts?.getSnapshot ? face.hooks.toasts.getSnapshot().length : 0, 0)
+  } finally {
+    globalThis.fetch = previousFetch
+    globalThis.window.location = previousLocation
+  }
+})
+
+test('a global custom sound replaces the built-in for every reminder kind at the same volume', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const fetches = []
+  const previousFetch = globalThis.fetch
+  const previousLocation = globalThis.window.location
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('soundVolume', 30)
+    face.setSetting('customSound', { name: 'x.wav', file: 'dsh-ding-sound-abc.wav' })
+    await settleAsync(4)
+    fetches.length = 0
+    mod.__internals.chime('done')
+    mod.__internals.chime('ask')
+    mod.__internals.chime('approval')
+    await settleAsync(4)
+    const payloads = fetches.filter((entry) => entry.input === '/dsh-ding/sound').map((entry) => JSON.parse(entry.init.body))
+    assert.equal(payloads.length, 3)
+    for (const payload of payloads) assert.deepEqual(payload, { kind: payload.kind, volume: 30, customSound: 'dsh-ding-sound-abc.wav' })
+  } finally {
+    globalThis.fetch = previousFetch
+    globalThis.window.location = previousLocation
+  }
+})
+
+
+
+test('the WebAudio fallback scales the built-in chime with the GainNode by soundVolume', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass({ initialState: 'running' })
+  const previousLocation = globalThis.window.location
+  const previousAudioContext = globalThis.window.AudioContext
+  globalThis.window.location = { protocol: 'https:', hostname: 'remote.example.com' }
+  globalThis.window.AudioContext = FakeAudioContext
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('soundVolume', 50)
+    mod.__internals.chime('done')
+    assert.equal(instances.length, 1)
+    const ramps = instances[0].gains.flatMap((g) => g.gain.ramps || [])
+    assert.ok(ramps.some((v) => Math.abs(v - 0.0275) < 1e-9), 'volume 50 halves the 0.055 tone gain')
+    const before = instances[0].oscillators.length
+    face.setSetting('soundVolume', 0)
+    mod.__internals.chime('done')
+    assert.equal(instances[0].oscillators.length, before, 'volume 0 schedules no audible oscillator')
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.window.AudioContext = previousAudioContext
+  }
+})
+
+test('the WebAudio fallback decodes and plays a custom WAV through an AudioBufferSourceNode with GainNode volume', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const instances = []
+  class DecodingAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 1; this.destination = {}; this.sources = []; this.gains = []; this.decoded = []; instances.push(this) }
+    createGain() { const g = { gain: { value: 0, setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; this.gains.push(g); return g }
+    createBufferSource() { const s = { buffer: null, connect() {}, start(at) { s.startedAt = at } }; this.sources.push(s); return s }
+    decodeAudioData(buf, ok, err) { this.decoded.push(buf); const result = Promise.resolve({ fakeBuffer: true, bytes: buf }); if (ok) result.then(ok); return result }
+  }
+  const previousLocation = globalThis.window.location
+  const previousAudioContext = globalThis.window.AudioContext
+  const previousFetch = globalThis.fetch
+  const fetches = []
+  const wav = makeClientWav({ seconds: 0.2 })
+  globalThis.window.location = { protocol: 'https:', hostname: 'remote.example.com' }
+  globalThis.window.AudioContext = DecodingAudioContext
+  globalThis.fetch = (input) => {
+    fetches.push(String(input))
+    if (String(input).startsWith('/dsh-ding/sound/custom?file=')) {
+      return Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(wav.buffer.slice(wav.byteOffset, wav.byteOffset + wav.byteLength)) })
+    }
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('soundVolume', 40)
+    face.setSetting('customSound', { name: 'x.wav', file: 'dsh-ding-sound-abc.wav' })
+    await settleAsync(4)
+    fetches.length = 0
+    mod.__internals.chime('done')
+    await settleAsync(8)
+    assert.ok(fetches.some((url) => url === '/dsh-ding/sound/custom?file=dsh-ding-sound-abc.wav'))
+    const inst = instances[0]
+    assert.equal(inst.sources.length, 1)
+    assert.equal(inst.sources[0].buffer.fakeBuffer, true)
+    assert.ok(inst.gains.some((g) => Math.abs(g.gain.value - 0.4) < 1e-9), 'the GainNode carries volume 40')
+    assert.equal(inst.oscillators ? inst.oscillators.length : 0, 0, 'no built-in fallback pattern is scheduled')
+  } finally {
+    globalThis.window.location = previousLocation
+    globalThis.window.AudioContext = previousAudioContext
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('validateCustomSoundBytes accepts only 16-bit PCM 44.1/48 kHz mono or stereo WAVs up to 1 MB and 10 seconds', () => {
+  const mod = loadBundle()
+  const v = mod.__internals.validateCustomSoundBytes
+  for (const options of [{}, { sampleRate: 48000 }, { channels: 2 }, { sampleRate: 48000, channels: 2 }, { seconds: 10 }]) {
+    assert.equal(v(makeClientWav(options)).ok, true, JSON.stringify(options))
+  }
+  for (const options of [{ audioFormat: 3 }, { sampleRate: 22050 }, { channels: 3 }, { bits: 8 }, { seconds: 10.01 }]) {
+    assert.equal(v(makeClientWav(options)).ok, false, JSON.stringify(options))
+  }
+  assert.equal(v(Buffer.alloc(1024 * 1024 + 1)).ok, false)
+  assert.equal(v(Buffer.from('not a wav')).ok, false)
+})
+
+function withSoundPanelState(mod, props) {
+  const original = React.useState
+  const slots = []
+  let index = 0
+  React.useState = (initial) => {
+    const i = index++
+    if (!(i in slots)) slots[i] = initial
+    return [slots[i], (value) => { slots[i] = value }]
+  }
+  const render = () => { index = 0; return renderTree(mod.__internals.SettingsSoundPanel(props)) }
+  try {
+    render()
+  } catch (error) {
+    React.useState = original
+    throw error
+  }
+  return {
+    getTree: render,
+    restore() { React.useState = original },
+  }
+}
+
+test('the settings sound screen rejects an invalid file and uploads a valid WAV through the custom sound route', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  const c = mod.__internals.copy()
+  const settingCalls = []
+  const props = { c, current: face.hooks.settings.getSnapshot(), setSetting: (name, value) => settingCalls.push([name, value]), previewSound: () => {} }
+  const state = withSoundPanelState(mod, props)
+  try {
+    let input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+    input.props.onChange({ target: { files: [{ name: 'note.txt', size: 10 }] } })
+    assert.ok(JSON.stringify(state.getTree()).includes('只支持 .wav 文件'))
+    input.props.onChange({ target: { files: [{ name: 'big.wav', size: 2 * 1024 * 1024 }] } })
+    assert.ok(JSON.stringify(state.getTree()).includes('文件超过 1 MB 上限'))
+
+    const wav = makeClientWav({ seconds: 0.1 })
+    const fetches = []
+    const previousFetch = globalThis.fetch
+    globalThis.fetch = (url, init) => {
+      fetches.push({ url, init })
+      if (url === '/dsh-ding/sound/custom') {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, customSound: { name: 'good.wav', file: 'dsh-ding-sound-abc.wav' } }) })
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) })
+    }
+    try {
+      input.props.onChange({ target: { files: [{ name: 'good.wav', size: wav.length, arrayBuffer: () => Promise.resolve(wav.buffer.slice(wav.byteOffset, wav.byteOffset + wav.byteLength)) }] } })
+      await settleAsync(8)
+      assert.equal(fetches.filter((x) => x.url === '/dsh-ding/sound/custom').length, 1)
+      const sent = JSON.parse(fetches.find((x) => x.url === '/dsh-ding/sound/custom').init.body)
+      assert.equal(sent.name, 'good.wav')
+      assert.equal(sent.dataBase64, wav.toString('base64'))
+      assert.deepEqual(settingCalls.at(-1), ['customSound', { name: 'good.wav', file: 'dsh-ding-sound-abc.wav' }])
+    } finally {
+      globalThis.fetch = previousFetch
+    }
+  } finally {
+    state.restore()
+  }
+})
+
+
+
+test('the built-in chimes stay the two fixed tones and approval reuses the ask three-beat chime', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const fetches = []
+  const previousFetch = globalThis.fetch
+  const previousLocation = globalThis.window.location
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = (input, init) => { fetches.push({ input, init }); return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true }) }) }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    mod.__internals.chime('done')
+    mod.__internals.chime('ask')
+    mod.__internals.chime('approval')
+    await settleAsync(4)
+    const kinds = fetches.filter((x) => x.input === '/dsh-ding/sound').map((x) => JSON.parse(x.init.body).kind)
+    assert.deepEqual(kinds, ['done', 'ask', 'ask'], 'approval reuses the ask chime; there is no third approval tone')
+  } finally {
+    globalThis.fetch = previousFetch
+    globalThis.window.location = previousLocation
+  }
+})
+
+test('the settings sound screen preview button invokes the shared preview chain', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  let previews = 0
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+    previewSound: () => { previews += 1 },
+    initialCategory: 'sound',
+  }))
+  const button = collectNodes(tree).find((n) => n.type === 'button' && n.children.join('') === '试听')
+  assert.ok(button)
+  button.props.onClick()
+  assert.equal(previews, 1)
+})
+
+test('a cleared custom sound returns to the built-in chime at the same volume', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const fetches = []
+  const previousFetch = globalThis.fetch
+  const previousLocation = globalThis.window.location
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.fetch = (input, init) => { fetches.push({ input, init }); return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, played: true }) }) }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('soundVolume', 25)
+    face.setSetting('customSound', { name: 'x.wav', file: 'dsh-ding-sound-abc.wav' })
+    await settleAsync(4)
+    fetches.length = 0
+    face.setSetting('customSound', null)
+    await settleAsync(4)
+    fetches.length = 0
+    mod.__internals.chime('done')
+    await settleAsync(4)
+    const body = JSON.parse(fetches.find((x) => x.input === '/dsh-ding/sound').init.body)
+    assert.deepEqual(body, { kind: 'done', volume: 25 })
+  } finally {
+    globalThis.fetch = previousFetch
+    globalThis.window.location = previousLocation
   }
 })

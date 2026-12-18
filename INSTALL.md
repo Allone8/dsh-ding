@@ -21,7 +21,7 @@
 dsh-ding/
   package.json          # 包身份 + dsh.bundle / dsh.client 声明
   cordis.patch.yml      # carrier bundle：挂载 Loader 行
-  lib/index.js          # host 半：挂载 focus/sound/notify/dismiss/settings 路由与宿主设置文档
+  lib/index.js          # host 半：挂载 focus/sound/sound-custom/notify/dismiss/settings 路由与宿主设置文档
   lib/client.js         # client 半：弹窗 + 设置页 + 系统通知 + WebAudio 兜底
   test/client.test.mjs  # 客户端 headless 测试
   test/host.test.mjs    # 宿主路由、WAV 音频与平台降级测试
@@ -145,7 +145,7 @@ Remove-Item "$HOME\.dsh\plugins\dsh-ding" -Recurse -Force
 
 ### 残留清理（可选）
 
-设置真源是宿主 JSON 文档 `$DSH_HOME/storages/dsh_ding_settings.json`（domain `dsh_ding_settings`）。升级后旧版 localStorage 的键 `dsh-ding.settings.v1` 只作写穿镜像缓存，不再为真源；确认迁移成功后可在控制台执行：
+设置真源是宿主 JSON 文档 `$DSH_HOME/storages/dsh_ding_settings.json`（domain `dsh_ding_settings`）。自定义铃声副本在 `$DSH_HOME/data/dsh-ding/sounds`（`dshPath('data','dsh-ding','sounds')` 下，按内容 sha256 命名，换文件或清除时自动删旧副本）。升级后旧版 localStorage 的键 `dsh-ding.settings.v1` 只作写穿镜像缓存，不再为真源；确认迁移成功后可在控制台执行：
 
 ```js
 localStorage.removeItem("dsh-ding.settings.v1")
@@ -180,7 +180,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 170` / `fail 0`。
+也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 200` / `fail 0`。
 
 ---
 

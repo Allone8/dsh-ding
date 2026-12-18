@@ -97,18 +97,20 @@ test('the host half exports a Cordis function plugin', () => {
 
 test('apply() mounts the focus, sound, debug, notification and dismissal routes without replacing anything', () => {
   const routes = mountHost()
-  assert.equal(routes.length, 5)
+  assert.equal(routes.length, 6)
   const focus = routes.find((r) => r.path === '/dsh-ding/focus')
   const sound = routes.find((r) => r.path === '/dsh-ding/sound')
   const debug = routes.find((r) => r.path === '/dsh-ding/debug')
   const notify = routes.find((r) => r.path === '/dsh-ding/notify')
   const dismiss = routes.find((r) => r.path === '/dsh-ding/dismiss')
+  const settings = routes.find((r) => r.path === '/dsh-ding/settings')
   assert.ok(focus, 'focus route must be mounted')
   assert.ok(sound, 'sound route must be mounted')
   assert.ok(debug, 'debug route must be mounted')
   assert.ok(notify, 'native notification route must be mounted')
   assert.ok(dismiss, 'native notification dismissal route must be mounted')
-  for (const route of [focus, sound, debug, notify, dismiss]) {
+  assert.ok(settings, 'settings route must be mounted')
+  for (const route of [focus, sound, debug, notify, dismiss, settings]) {
     assert.equal(route.kind, 'exact', 'an exact route can never shadow a prefix owner')
     assert.equal(typeof route.handler, 'function')
   }
@@ -869,5 +871,220 @@ test('activation maintenance prunes old logs even while logging is disabled', as
   } finally {
     host.__internals.resetDebugStateForTests()
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+/* ── persistent settings: domain spec + /dsh-ding/settings ─────────── */
+
+function defaultSettingsDocument() {
+  return JSON.parse(JSON.stringify(host.__internals.SETTINGS_DOMAIN_SPEC.global.initial))
+}
+
+function makeSettingsDomain(document) {
+  let doc = JSON.parse(JSON.stringify(document ?? defaultSettingsDocument()))
+  let writes = 0
+  return {
+    global: {
+      get: () => doc,
+      set: async (next) => {
+        writes += 1
+        doc = JSON.parse(JSON.stringify(next))
+      },
+    },
+    close() {},
+    get writes() { return writes },
+    get document() { return doc },
+    setDocument(next) { doc = JSON.parse(JSON.stringify(next)) },
+  }
+}
+
+function settingsRouteFor(domain) {
+  return {
+    path: '/dsh-ding/settings',
+    handler: (request, response) => host.__internals.handleSettings(() => null, request, response, { domain }),
+  }
+}
+
+function mountHostWithStorage(storageDomain) {
+  const registered = []
+  const webServer = { register(route) { registered.push(route); return () => {} } }
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') return webServer
+      if (name === 'storageDomain') return storageDomain
+      return undefined
+    },
+    inject(names, cb) {
+      if (names.includes('webServer')) cb({ webServer, effect(fn) { fn() } })
+      if (names.includes('storageDomain')) cb({ storageDomain, effect(fn) { fn() } })
+    },
+  }
+  host.apply(ctx)
+  return registered
+}
+
+test('the settings domain spec is dsh_ding_settings v1 single/global with no tables or schemaVersion', () => {
+  assert.equal(host.SETTINGS_PATH, '/dsh-ding/settings')
+  assert.equal(host.SETTINGS_DOMAIN_NAME, 'dsh_ding_settings')
+  const spec = host.__internals.SETTINGS_DOMAIN_SPEC
+  assert.equal(spec.name, 'dsh_ding_settings')
+  assert.equal(spec.version, 1)
+  assert.equal(spec.layout, 'single')
+  assert.deepEqual(spec.tables, {})
+  assert.equal('schemaVersion' in spec, false)
+  assert.deepEqual(spec.global.initial.settings, host.__internals.DEFAULT_SETTINGS)
+  assert.equal(spec.global.initial.revision, 0)
+  assert.equal(spec.global.schema.safeParse(null).success, false, 'null is the never-written sentinel')
+  assert.equal(spec.global.schema.safeParse(spec.global.initial).success, true)
+})
+
+test('GET /dsh-ding/settings returns the canonical settings document and revision', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const res = await callRoute(settingsRouteFor(domain), 'GET')
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), {
+    ok: true,
+    settings: host.__internals.DEFAULT_SETTINGS,
+    revision: 0,
+  })
+})
+
+test('POST /dsh-ding/settings validates, replaces the whole document and bumps revision', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const settings = { ...host.__internals.DEFAULT_SETTINGS, toast: false, durationMs: 15000 }
+  const res = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings, baseRevision: 0 }))
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), { ok: true, settings, revision: 1 })
+  assert.equal(domain.writes, 1)
+  assert.deepEqual(domain.document, { settings, revision: 1 })
+  const again = await callRoute(settingsRouteFor(domain), 'GET')
+  assert.deepEqual(JSON.parse(again.body), { ok: true, settings, revision: 1 })
+})
+
+test('POST settings fills missing known keys with defaults', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const res = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings: { sound: false }, baseRevision: 0 }))
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body).settings, { ...host.__internals.DEFAULT_SETTINGS, sound: false })
+})
+
+test('POST settings rejects unknown keys without writing', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const settings = { ...host.__internals.DEFAULT_SETTINGS, bogus: true }
+  const res = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings, baseRevision: 0 }))
+  assert.equal(res.status, 400)
+  assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'invalid' })
+  assert.equal(domain.writes, 0)
+  assert.equal(domain.document.revision, 0)
+})
+
+test('POST settings rejects invalid value types', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  for (const settings of [
+    { ...host.__internals.DEFAULT_SETTINGS, durationMs: '8000' },
+    { ...host.__internals.DEFAULT_SETTINGS, debug: 1 },
+    { ...host.__internals.DEFAULT_SETTINGS, durationMs: -1 },
+    { ...host.__internals.DEFAULT_SETTINGS, retentionDays: 1.5 },
+  ]) {
+    const res = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings, baseRevision: 0 }))
+    assert.equal(res.status, 400)
+    assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'invalid' })
+  }
+  assert.equal(domain.writes, 0)
+})
+
+test('POST settings answers 409 with the current document when baseRevision is stale', async () => {
+  const current = { settings: { ...host.__internals.DEFAULT_SETTINGS, toast: false }, revision: 3 }
+  const domain = makeSettingsDomain(current)
+  const stale = await callRoute(
+    settingsRouteFor(domain),
+    'POST',
+    JSON.stringify({ settings: host.__internals.DEFAULT_SETTINGS, baseRevision: 2 }),
+  )
+  assert.equal(stale.status, 409)
+  assert.deepEqual(JSON.parse(stale.body), { ok: false, error: 'stale', settings: current.settings, revision: 3 })
+  assert.equal(domain.writes, 0)
+})
+
+test('POST settings requires an integer baseRevision and valid JSON', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const missing = await callRoute(settingsRouteFor(domain), 'POST', JSON.stringify({ settings: host.__internals.DEFAULT_SETTINGS }))
+  assert.equal(missing.status, 400)
+  assert.deepEqual(JSON.parse(missing.body), { ok: false, error: 'invalid' })
+  const malformed = await callRoute(settingsRouteFor(domain), 'POST', '{not json')
+  assert.equal(malformed.status, 400)
+  assert.equal(domain.writes, 0)
+})
+
+test('the settings route allows only GET and POST', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const res = await callRoute(settingsRouteFor(domain), 'PUT', '{}')
+  assert.equal(res.status, 405)
+  assert.match(String(res.headers.allow), /GET/)
+  assert.match(String(res.headers.allow), /POST/)
+})
+
+test('the settings route reports 503 unavailable while no domain is open', async () => {
+  const res = await callRoute(settingsRouteFor(null), 'GET')
+  assert.equal(res.status, 503)
+  assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'unavailable' })
+})
+
+test('the settings route honours the Connection trust fence for GET and POST', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const route = {
+    path: '/dsh-ding/settings',
+    handler: (request, response) => host.__internals.handleSettings(() => ({ requestRejection: () => 401 }), request, response, { domain }),
+  }
+  const get = await callRoute(route, 'GET')
+  assert.equal(get.status, 401)
+  const post = await callRoute(route, 'POST', JSON.stringify({ settings: host.__internals.DEFAULT_SETTINGS, baseRevision: 0 }))
+  assert.equal(post.status, 401)
+  assert.equal(domain.writes, 0)
+})
+
+test('two concurrent POSTs at the same baseRevision let exactly one writer win', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const route = settingsRouteFor(domain)
+  const base = host.__internals.DEFAULT_SETTINGS
+  const [a, b] = await Promise.all([
+    callRoute(route, 'POST', JSON.stringify({ settings: { ...base, toast: false }, baseRevision: 0 })),
+    callRoute(route, 'POST', JSON.stringify({ settings: { ...base, sound: false }, baseRevision: 0 })),
+  ])
+  assert.deepEqual([a.status, b.status].sort(), [200, 409])
+  assert.equal(domain.writes, 1, 'the stale writer must not overwrite the winner')
+})
+
+test('apply() opens dsh_ding_settings through storageDomain and serves the settings route', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const opened = []
+  const storageDomain = {
+    async open(spec) { opened.push(spec); return domain },
+  }
+  const routes = mountHostWithStorage(storageDomain)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0], host.__internals.SETTINGS_DOMAIN_SPEC)
+  const settings = routes.find((route) => route.path === '/dsh-ding/settings')
+  assert.ok(settings, 'the settings route is mounted')
+  const res = await callRoute(settings, 'GET')
+  assert.equal(res.status, 200)
+  assert.equal(JSON.parse(res.body).revision, 0)
+})
+
+test('apply() survives a rejected storageDomain.open and the settings route reports unavailable', async () => {
+  const storageDomain = { async open() { throw new Error('storage down') } }
+  const originalWarn = console.warn
+  console.warn = () => {}
+  try {
+    const routes = mountHostWithStorage(storageDomain)
+    await new Promise((resolve) => setImmediate(resolve))
+    const settings = routes.find((route) => route.path === '/dsh-ding/settings')
+    assert.ok(settings)
+    const res = await callRoute(settings, 'GET')
+    assert.equal(res.status, 503)
+    assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'unavailable' })
+  } finally {
+    console.warn = originalWarn
   }
 })

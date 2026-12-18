@@ -35,17 +35,14 @@ DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**�
 
 ## 设置
 
-设置 → 任务提醒：
+设置 → 任务提醒 采用「分类侧栏」布局：左栏顶部是「搜索设置…」输入框和七个分类（总览 / 事件开关 / 通道与通用 / 铃声与音量 / 通知模板 / 导入 / 导出 / 诊断日志），右栏一次只显示一屏，默认「总览」。当前可用：
 
-- 右下角弹窗 开/关
-- 系统通知 开/关（含权限状态与手动开启按钮）
-- 提示音 开/关
-- 弹窗停留时间：4 秒 / 8 秒 / 15 秒 / 30 秒 / 直到手动关闭（**应用内弹窗与系统通知（含“等你回答”提醒）共用这一项**）
-- 诊断日志 开/关 + 打开日志文件夹；日志按 UTC 日期写入 `dsh-ding-YYYY-MM-DD.log`
-- 日志保留：3 / 7（默认）/ 14 / 30 天 / 永久保留；写入和插件启动时自动删除超出保留天数的旧日志
-- “试一下弹窗”预览按钮（无视开关，总能预览）；“试一下系统通知”直接验证当前环境的系统通知与提示音是否可达
+- **总览**：事件开关已开 / 音量 / 自定义铃声 / 模板为默认文案 四个统计块，以及按分类进入入口
+- **通道与通用**：右下角弹窗 开/关、系统通知 开/关（含权限状态与手动开启按钮）、提示音 开/关、弹窗停留时间（4 秒 / 8 秒 / 15 秒 / 30 秒 / 直到手动关闭；**应用内弹窗与系统通知（含“等你回答”提醒）共用这一项**）、系统通知权限、效果预览（“试一下弹窗”无视开关总能预览；“试一下系统通知”直接验证当前环境的系统通知与提示音是否可达）
+- **诊断日志**：诊断日志 开/关 + 打开日志文件夹；日志按 UTC 日期写入 `dsh-ding-YYYY-MM-DD.log`；日志保留 3 / 7（默认）/ 14 / 30 天 / 永久保留（写入和插件启动时自动删除超出保留天数的旧日志）
+- **事件开关 / 铃声与音量 / 通知模板 / 导入 / 导出** 四类随对应能力在后续实施切片补齐。
 
-设置存于浏览器 localStorage（键 `dsh-ding.settings.v1`）。
+设置以宿主 JSON 文档 `dsh_ding_settings`（`$DSH_HOME/storages/dsh_ding_settings.json`）为唯一真源，读写走 `GET/POST /dsh-ding/settings`，用 `revision` 做乐观并发（409 时刷新）。首次升级会把本浏览器 localStorage 的旧 6 键设置自动静默迁入（宿主已有值则宿主赢，迁完 localStorage 作为写穿镜像缓存保留）。宿主不可用时自动回退 localStorage，并在设置页提示「当前为本机浏览器存储，宿主不可用。恢复后以宿主为准。」，窗口重新聚焦时重试。
 
 > 系统通知受操作系统与浏览器权限控制：如果在 Windows 通知设置/专注助手、macOS 系统通知设置、Linux 桌面通知或浏览器权限中关闭了 DSH 通知，系统弹窗会被拦截，插件无法绕过。
 
@@ -60,7 +57,7 @@ window["dsh-ding"].preview("ask")  // 预览等待回答弹窗
 
 ## 安装
 
-本包同时提供客户端与宿主半边（见 `cordis.patch.yml`）：把包放进 profile 的 `node_modules`，并让 Loader 挂上 `ding` 行 —— 这一行既把客户端 bundle 送上启动图，也在宿主里挂载 `/dsh-ding/focus`、`/dsh-ding/sound`、`/dsh-ding/notify` 与 `/dsh-ding/dismiss` 路由。
+本包同时提供客户端与宿主半边（见 `cordis.patch.yml`）：把包放进 profile 的 `node_modules`，并让 Loader 挂上 `ding` 行 —— 这一行既把客户端 bundle 送上启动图，也在宿主里挂载 `/dsh-ding/focus`、`/dsh-ding/sound`、`/dsh-ding/notify`、`/dsh-ding/dismiss` 与 `/dsh-ding/settings` 路由。
 
 > `koffi` 仅在 Windows 宿主用于提窗与 `PlaySoundW` 放音（DSH 桌面端自带，位于 `app.asar/dsh/node_modules/koffi`）；macOS 提示音使用系统自带 `/usr/bin/afplay`，不依赖 `koffi`；Linux 与远程浏览器在缺少宿主支持时也会静默降级，不影响插件加载与弹窗提醒。
 
@@ -102,7 +99,7 @@ window["dsh-ding"].preview("ask")  // 预览等待回答弹窗
 
 ## 结构
 
-- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音）、`/dsh-ding/notify`（Windows WinRT 提醒通知）与 `/dsh-ding/dismiss`（按 tag 摘掉系统卡片）路由
+- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音）、`/dsh-ding/notify`（Windows WinRT 提醒通知）、`/dsh-ding/dismiss`（按 tag 摘掉系统卡片）与 `/dsh-ding/settings`（宿主 JSON 设置文档，带 revision 乐观并发）路由
 - `lib/client.js` — client 半：`shell.overlay` 的 toast 栈、`settings.section` 的设置页、系统通知与 WebAudio 兜底
 - `cordis.patch.yml` — carrier bundle 的 loader 行
 - `test/client.test.mjs` — 客户端无头单测（假 DOM + 假 React + 假 Cordis context）
@@ -118,7 +115,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`（共 72 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置，以及宿主通知/提窗/提示音路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
+也可直接用 Node.js >= 22 运行 `npm test`（共 99 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
 
 ## 设计要点
 

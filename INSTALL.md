@@ -21,7 +21,7 @@
 dsh-ding/
   package.json          # 包身份 + dsh.bundle / dsh.client 声明
   cordis.patch.yml      # carrier bundle：挂载 Loader 行
-  lib/index.js          # host 半：挂载 /dsh-ding/focus 与 /dsh-ding/sound 路由
+  lib/index.js          # host 半：挂载 focus/sound/notify/dismiss/settings 路由与宿主设置文档
   lib/client.js         # client 半：弹窗 + 设置页 + 系统通知 + WebAudio 兜底
   test/client.test.mjs  # 客户端 headless 测试
   test/host.test.mjs    # 宿主路由、WAV 音频与平台降级测试
@@ -145,13 +145,13 @@ Remove-Item "$HOME\.dsh\plugins\dsh-ding" -Recurse -Force
 
 ### 残留清理（可选）
 
-设置存在浏览器 localStorage，键名 `dsh-ding.settings.v1`。控制台执行：
+设置真源是宿主 JSON 文档 `$DSH_HOME/storages/dsh_ding_settings.json`（domain `dsh_ding_settings`）。升级后旧版 localStorage 的键 `dsh-ding.settings.v1` 只作写穿镜像缓存，不再为真源；确认迁移成功后可在控制台执行：
 
 ```js
 localStorage.removeItem("dsh-ding.settings.v1")
 ```
 
-不删也无害（没有插件读它）。
+不删也无害（它只是镜像缓存）。
 
 ---
 
@@ -180,7 +180,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 39` / `fail 0`。
+也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 99` / `fail 0`。
 
 ---
 

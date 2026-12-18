@@ -279,31 +279,41 @@ test('settings page renders the toggles, switches, and preview controls with val
     if (typeof node.type === 'function') return render(node.type(node.props))
     return { ...node, children: (node.children || []).map(render) }
   }
-  const tree = render(settings.Component({
-    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
-    setSetting: (k, v) => calls.push([k, v]),
-    previewNative: () => {},
-  }))
-  assert.equal(tree.type, 'div')
-  assert.match(tree.props.className, /ding-settings/)
   const walk = (n, out = []) => {
     if (!n || typeof n !== 'object') return out
     out.push(n)
     for (const c of n.children || []) walk(c, out)
     return out
   }
-  const nodes = walk(tree)
-  const switches = nodes.filter(n => n.type === 'button' && n.props.role === 'switch')
-  assert.equal(switches.length, 4, 'four toggle switches for toast, native, sound, and debug')
-  switches[0].props.onClick()
+  const baseProps = {
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (k, v) => calls.push([k, v]),
+    previewNative: () => {},
+  }
+  const generalTree = render(settings.Component({ ...baseProps, initialCategory: 'general' }))
+  assert.equal(generalTree.type, 'div')
+  assert.match(generalTree.props.className, /ding-settings/)
+  const generalNodes = walk(generalTree)
+  const generalSwitches = generalNodes.filter(n => n.type === 'button' && n.props.role === 'switch')
+  assert.equal(generalSwitches.length, 3, 'toast, native and sound switches live in 通道与通用')
+  generalSwitches[0].props.onClick()
   assert.deepEqual(calls[0], ['toast', !face.hooks.settings.getSnapshot().toast])
-  const selects = nodes.filter(n => n.type === 'select')
-  assert.equal(selects.length, 2, 'duration and log-retention selectors')
-  assert.equal(selects[1].props.value, '7', 'retention defaults to seven days')
-  selects[1].props.onChange({ target: { value: '14' } })
+  const generalSelects = generalNodes.filter(n => n.type === 'select')
+  assert.equal(generalSelects.length, 1, 'the duration selector lives in 通道与通用')
+  generalSelects[0].props.onChange({ target: { value: '15000' } })
+  assert.deepEqual(calls.at(-1), ['durationMs', 15000])
+  assert.equal(generalNodes.filter(n => n.props?.className === 'ding-status').length, 1, 'permission status pill')
+
+  const diagnosticsTree = render(settings.Component({ ...baseProps, initialCategory: 'diagnostics' }))
+  const diagnosticsNodes = walk(diagnosticsTree)
+  const diagnosticsSwitches = diagnosticsNodes.filter(n => n.type === 'button' && n.props.role === 'switch')
+  assert.equal(diagnosticsSwitches.length, 1, 'the debug switch lives in 诊断日志')
+  const retention = diagnosticsNodes.filter(n => n.type === 'select')
+  assert.equal(retention.length, 1, 'the log-retention selector lives in 诊断日志')
+  assert.equal(retention[0].props.value, '7', 'retention defaults to seven days')
+  retention[0].props.onChange({ target: { value: '14' } })
   assert.deepEqual(calls.at(-1), ['retentionDays', 14])
-  const status = nodes.filter(n => n.props?.className === 'ding-status')
-  assert.equal(status.length, 1, 'permission status pill')
 })
 
 test('settings writes persist and notify subscribers', () => {
@@ -337,13 +347,17 @@ test('changing the log-retention window syncs the host settings including it', a
     const face = h.entry('settings.section').options.inject()
     face.setSetting('retentionDays', 14)
     await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(fetches.length, 1, 'one host settings sync')
-    assert.equal(fetches[0].input, '/dsh-ding/debug')
-    assert.deepEqual(JSON.parse(fetches[0].init.body), {
+    const debugCalls = fetches.filter((entry) => entry.input === '/dsh-ding/debug')
+    assert.equal(debugCalls.length, 1, 'one host debug sync')
+    assert.deepEqual(JSON.parse(debugCalls[0].init.body), {
       action: 'set',
       enabled: false,
       retentionDays: 14,
     })
+    const settingsPosts = fetches.filter((entry) => entry.input === '/dsh-ding/settings' && entry.init && entry.init.method === 'POST')
+    assert.equal(settingsPosts.length, 1, 'the setting is also persisted to the host document')
+    assert.equal(JSON.parse(settingsPosts[0].init.body).baseRevision, 0)
+    assert.equal(JSON.parse(settingsPosts[0].init.body).settings.retentionDays, 14)
     assert.equal(face.hooks.settings.getSnapshot().retentionDays, 14)
   } finally {
     globalThis.window.location = previousLocation
@@ -484,7 +498,7 @@ test('Windows reminders go through the host toast with an Open session action', 
       lifetimeMs: 8000,
     })
     assert.equal(payload.lifetimeMs, 8000, 'the configured dwell must reach the OS card, not just the in-app one')
-    assert.equal(focusListeners.length, 1, 'the page must arm exactly one activation listener')
+    assert.equal(focusListeners.length, 2, 'one host-toast activation listener and one settings refresh listener')
     focusListeners[0]()
     await new Promise((resolve) => setImmediate(resolve))
     await new Promise((resolve) => setImmediate(resolve))
@@ -698,10 +712,10 @@ test('local desktop chimes route through /dsh-ding/sound without double-playing 
     h.setStatus(new Map([['s1', ASKING]]))
     await new Promise((resolve) => setImmediate(resolve))
 
-    assert.equal(fetches.length, 2)
-    assert.equal(fetches[0].input, '/dsh-ding/sound')
-    assert.deepEqual(JSON.parse(fetches[0].init.body), { kind: 'done' })
-    assert.deepEqual(JSON.parse(fetches[1].init.body), { kind: 'ask' })
+    const soundCalls = fetches.filter((entry) => entry.input === '/dsh-ding/sound')
+    assert.equal(soundCalls.length, 2)
+    assert.deepEqual(JSON.parse(soundCalls[0].init.body), { kind: 'done' })
+    assert.deepEqual(JSON.parse(soundCalls[1].init.body), { kind: 'ask' })
     assert.equal(instances.length, 0, 'WebAudio fallback must stay quiet when host played')
   } finally {
     globalThis.window.location = previousLocation
@@ -761,7 +775,7 @@ test('remote browser origins skip host sound and play locally via WebAudio', asy
     mod.__internals.chime('done')
     await new Promise((resolve) => setImmediate(resolve))
 
-    assert.equal(fetches.length, 0, 'a remote browser must not ring the server host')
+    assert.equal(fetches.filter((input) => input === '/dsh-ding/sound').length, 0, 'a remote browser must not ring the server host')
     assert.equal(instances.length, 1)
     assert.deepEqual(instances[0].oscillators.map((o) => o.frequency.value), [987.77, 1318.51])
   } finally {
@@ -814,26 +828,27 @@ test('first user gesture unlocks AudioContext early and previewNative chimes whe
     assert.equal(instances.length, 1)
     assert.equal(instances[0].state, 'running')
     assert.ok(removed.some(([type]) => type === 'pointerdown'))
+    fetches.length = 0
 
     const settingsFace = h.entry('settings.section').options.inject()
     settingsFace.previewNative()
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(notifications.length, 1)
-    assert.equal(fetches.length, 1)
-    assert.equal(fetches[0].input, '/dsh-ding/sound')
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/sound').length, 1)
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/sound')[0].input, '/dsh-ding/sound')
 
     settingsFace.setSetting('sound', false)
     settingsFace.previewNative()
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(notifications.length, 2)
-    assert.equal(fetches.length, 1, 'previewNative must stay silent when sound toggle is off')
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/sound').length, 1, 'previewNative must stay silent when sound toggle is off')
 
     FakeNotification.permission = 'default'
     settingsFace.setSetting('sound', true)
     settingsFace.previewNative()
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(notifications.length, 2, 'previewNative does not fire without permission')
-    assert.equal(fetches.length, 1, 'previewNative does not chime when OS toast could not show')
+    assert.equal(fetches.filter((entry) => entry.input === '/dsh-ding/sound').length, 1, 'previewNative does not chime when OS toast could not show')
 
     settingsFace.setSetting('debug', true)
     await settingsFace.openLogDir()
@@ -1065,5 +1080,432 @@ test('native notifications retain strong refs by tag and log full lifecycle even
     globalThis.window.location = previousLocation
     globalThis.fetch = previousFetch
     globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+/* ── persistent settings, migration and the variant-B shell ─────────── */
+
+const SETTINGS_DEFAULTS = {
+  toast: true,
+  native: true,
+  sound: true,
+  durationMs: 8000,
+  debug: false,
+  retentionDays: 7,
+}
+
+function settingsHttp(status, body) {
+  return Promise.resolve({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) })
+}
+
+async function settleAsync(rounds = 2) {
+  for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+function renderTree(node) {
+  if (!node || typeof node !== 'object') return node
+  if (typeof node.type === 'function') return renderTree(node.type(node.props))
+  return { ...node, children: (node.children || []).map(renderTree) }
+}
+
+function collectNodes(node, out = []) {
+  if (!node || typeof node !== 'object') return out
+  out.push(node)
+  for (const child of node.children || []) collectNodes(child, out)
+  return out
+}
+
+function withSettingsLocation() {
+  const previous = globalThis.window.location
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  return () => { globalThis.window.location = previous }
+}
+
+test('the settings page is the variant B shell: seven categories, default 总览 and a search box', () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+  }))
+  assert.match(tree.props.className, /ding-settings--variant-b/)
+  const nodes = collectNodes(tree)
+  const categories = nodes.filter((n) => n.type === 'button' && String(n.props.className).includes('ding-settings-category'))
+  assert.deepEqual(categories.map((n) => n.props['data-category']), ['overview', 'events', 'general', 'sound', 'templates', 'io', 'diagnostics'])
+  assert.deepEqual(categories.map((n) => n.children.join('')), ['总览', '事件开关', '通道与通用', '铃声与音量', '通知模板', '导入 / 导出', '诊断日志'])
+  assert.ok(nodes.some((n) => n.type === 'input' && n.props.placeholder === '搜索设置…'), 'the search field')
+  assert.equal(nodes.find((n) => n.props?.['data-panel'])?.props['data-panel'], 'overview', 'the default panel is 总览')
+  const text = JSON.stringify(tree)
+  for (const label of ['事件开关已开', '音量', '自定义铃声', '模板为默认文案', '按分类进入']) {
+    assert.ok(text.includes(label), 'the overview carries the stat/entry ' + label)
+  }
+  assert.equal(nodes.filter((n) => n.type === 'button' && n.props.role === 'switch').length, 0, 'the overview does not render the general switches')
+})
+
+test('startup reads settings from the host, adopts them and writes the localStorage mirror', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  const calls = []
+  const hostSettings = { ...SETTINGS_DEFAULTS, toast: false, durationMs: 15000 }
+  globalThis.fetch = (input, init) => {
+    calls.push({ input, init })
+    if (input === '/dsh-ding/settings' && (!init || !init.method || init.method === 'GET')) {
+      return settingsHttp(200, { ok: true, settings: hostSettings, revision: 4 })
+    }
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    assert.equal(face.hooks.settings.getSnapshot().toast, true, 'the local mirror is the pre-load value')
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().toast, false)
+    assert.equal(face.hooks.settings.getSnapshot().durationMs, 15000)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, true)
+    assert.equal(mod.__internals.getSettingsRevision(), 4)
+    assert.equal(JSON.parse(storage.get('dsh-ding.settings.v1')).toast, false, 'the mirror follows the host document')
+    const gets = calls.filter((c) => c.input === '/dsh-ding/settings' && (!c.init || !c.init.method || c.init.method === 'GET'))
+    assert.equal(gets.length, 1)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a host revision 0 silently migrates the legacy localStorage settings once and marks the browser', async () => {
+  storage.set('dsh-ding.settings.v1', JSON.stringify({ toast: false, durationMs: 15000 }))
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  let migrated = null
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings' && init && init.method === 'POST') {
+      migrated = JSON.parse(init.body)
+      return settingsHttp(200, { ok: true, settings: migrated.settings, revision: 1 })
+    }
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.ok(migrated, 'the old value was posted to the host')
+    assert.deepEqual(migrated.settings, { ...SETTINGS_DEFAULTS, toast: false, durationMs: 15000 }, 'missing keys use defaults; bad values are ignored')
+    assert.equal(migrated.baseRevision, 0)
+    assert.equal(storage.get('dsh-ding-settings-migrated'), '1', 'the one-shot versioned marker is set')
+    assert.equal(face.hooks.settings.getSnapshot().toast, false)
+    assert.equal(mod.__internals.getSettingsRevision(), 1)
+    assert.equal(JSON.parse(storage.get('dsh-ding.settings.v1')).toast, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+    storage.delete('dsh-ding-settings-migrated')
+  }
+})
+
+test('a migration conflict adopts the host document instead of overwriting it', async () => {
+  storage.set('dsh-ding.settings.v1', JSON.stringify({ toast: false }))
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings' && init && init.method === 'POST') {
+      return settingsHttp(409, { ok: false, error: 'stale', settings: { ...SETTINGS_DEFAULTS, sound: false }, revision: 2 })
+    }
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().sound, false)
+    assert.equal(face.hooks.settings.getSnapshot().toast, true, 'the host value wins over the old localStorage value')
+    assert.equal(storage.get('dsh-ding-settings-migrated'), undefined, 'a conflict is not a successful migration')
+    assert.equal(mod.__internals.getSettingsRevision(), 2)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a host document with revision > 0 wins over the local mirror and skips migration', async () => {
+  storage.set('dsh-ding.settings.v1', JSON.stringify({ toast: false }))
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  const methods = []
+  globalThis.fetch = (input, init) => {
+    methods.push(init && init.method ? init.method : 'GET')
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS, sound: false }, revision: 3 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().sound, false)
+    assert.equal(face.hooks.settings.getSnapshot().toast, true)
+    assert.equal(methods.includes('POST'), false, 'no migration write when the host is already populated')
+    assert.equal(JSON.parse(storage.get('dsh-ding.settings.v1')).sound, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a host failure falls back to localStorage, marks the host unavailable and shows the variant-B notice', async () => {
+  storage.set('dsh-ding.settings.v1', JSON.stringify({ toast: false, durationMs: 15000 }))
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = () => Promise.reject(new Error('host unreachable'))
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().toast, false, 'the localStorage mirror still drives the settings')
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+    const settings = h.entry('settings.section')
+    const tree = renderTree(settings.Component({
+      useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+      useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+      setSetting: () => {},
+      previewNative: () => {},
+    }))
+    assert.ok(JSON.stringify(tree).includes('当前为本机浏览器存储，宿主不可用。恢复后以宿主为准。'))
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('focus and visibilitychange re-read the host document', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  const prevWinAdd = globalThis.window.addEventListener
+  const prevWinRemove = globalThis.window.removeEventListener
+  const prevDocAdd = globalThis.document.addEventListener
+  const prevDocRemove = globalThis.document.removeEventListener
+  const winListeners = new Map()
+  const docListeners = new Map()
+  globalThis.window.addEventListener = (type, fn) => { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn) }
+  globalThis.window.removeEventListener = () => {}
+  globalThis.document.addEventListener = (type, fn) => { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn) }
+  globalThis.document.removeEventListener = () => {}
+  let current = { ok: true, settings: { ...SETTINGS_DEFAULTS, toast: false }, revision: 1 }
+  globalThis.fetch = (input) => input === '/dsh-ding/settings' ? settingsHttp(200, current) : settingsHttp(200, { ok: true })
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().toast, false)
+    current = { ok: true, settings: { ...SETTINGS_DEFAULTS, toast: true, sound: false }, revision: 2 }
+    for (const fn of winListeners.get('focus') || []) fn()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().toast, true)
+    assert.equal(face.hooks.settings.getSnapshot().sound, false)
+    current = { ok: true, settings: { ...SETTINGS_DEFAULTS, sound: true, debug: true }, revision: 3 }
+    for (const fn of docListeners.get('visibilitychange') || []) fn()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().sound, true)
+    assert.equal(face.hooks.settings.getSnapshot().debug, true)
+    assert.equal(mod.__internals.getSettingsRevision(), 3)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    globalThis.window.addEventListener = prevWinAdd
+    globalThis.window.removeEventListener = prevWinRemove
+    globalThis.document.addEventListener = prevDocAdd
+    globalThis.document.removeEventListener = prevDocRemove
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('setSetting posts the whole document with baseRevision and adopts the returned revision', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  const posts = []
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings' && init && init.method === 'POST') {
+      const body = JSON.parse(init.body)
+      posts.push(body)
+      return settingsHttp(200, { ok: true, settings: body.settings, revision: 3 })
+    }
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 2 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    face.setSetting('toast', false)
+    await settleAsync()
+    assert.equal(posts.length, 1)
+    assert.deepEqual(posts[0], { settings: { ...SETTINGS_DEFAULTS, toast: false }, baseRevision: 2 })
+    assert.equal(mod.__internals.getSettingsRevision(), 3)
+    assert.equal(face.hooks.settings.getSnapshot().toast, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a 409 on setSetting adopts the fresher host document and revision', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings' && init && init.method === 'POST') {
+      return settingsHttp(409, { ok: false, error: 'stale', settings: { ...SETTINGS_DEFAULTS, sound: false }, revision: 5 })
+    }
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 2 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    face.setSetting('toast', false)
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().sound, false)
+    assert.equal(face.hooks.settings.getSnapshot().toast, true, 'the stale local write is discarded')
+    assert.equal(mod.__internals.getSettingsRevision(), 5)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a 503 host read falls back to the localStorage mirror without losing settings', async () => {
+  storage.set('dsh-ding.settings.v1', JSON.stringify({ sound: false }))
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = (input) => input === '/dsh-ding/settings' ? settingsHttp(503, { ok: false, error: 'unavailable' }) : settingsHttp(200, { ok: true })
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().sound, false)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a malformed host payload is treated as unavailable and the local mirror stays in force', async () => {
+  storage.set('dsh-ding.settings.v1', JSON.stringify({ durationMs: 15000 }))
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = (input) => input === '/dsh-ding/settings' ? settingsHttp(200, { ok: true }) : settingsHttp(200, { ok: true })
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().durationMs, 15000)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('a successful host retry clears the unavailable notice', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  let failing = true
+  globalThis.fetch = (input) => {
+    if (input !== '/dsh-ding/settings') return settingsHttp(200, { ok: true })
+    if (failing) return Promise.reject(new Error('offline'))
+    return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS, toast: false }, revision: 1 })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+    failing = false
+    await face.reloadSettings()
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, true)
+    assert.equal(face.hooks.settings.getSnapshot().toast, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
+  }
+})
+
+test('setSetting still persists to localStorage when the host is unavailable', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLoc = withSettingsLocation()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = () => Promise.reject(new Error('host unreachable'))
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync()
+    face.setSetting('toast', false)
+    await settleAsync()
+    assert.equal(face.hooks.settings.getSnapshot().toast, false)
+    assert.equal(JSON.parse(storage.get('dsh-ding.settings.v1')).toast, false)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+  } finally {
+    restoreLoc()
+    globalThis.fetch = prevFetch
+    storage.delete('dsh-ding.settings.v1')
   }
 })

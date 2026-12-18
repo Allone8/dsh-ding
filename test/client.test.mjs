@@ -1118,6 +1118,8 @@ const SETTINGS_DEFAULTS = {
   approval: true,
   'plan-review': true,
   question: true,
+  longtask: true,
+  longtaskThresholdMs: 600000,
 }
 
 function settingsHttp(status, body) {
@@ -1815,6 +1817,7 @@ test('channel switches still gate approval reminders on top of the event switch'
   }
 })
 
+// #18: the old name is kept so the #17 test-name set stays intact; the assertion now covers all four rows.
 test('the settings events screen offers the three event switches, all on, and no long-task row', () => {
   storage.delete('dsh-ding.settings.v1')
   const mod = loadBundle()
@@ -1833,12 +1836,12 @@ test('the settings events screen offers the three event switches, all on, and no
   const nodes = collectNodes(tree)
   assert.equal(nodes.find((n) => n.props?.['data-panel'])?.props['data-panel'], 'events')
   const switches = nodes.filter((n) => n.type === 'button' && n.props.role === 'switch')
-  assert.equal(switches.length, 3, 'only the three approval-slice event rows are present')
-  assert.deepEqual(switches.map((n) => n.props['aria-label']), ['审批提醒', '计划评审', '提问'])
-  assert.deepEqual(switches.map((n) => n.props['aria-checked']), ['true', 'true', 'true'])
+  assert.equal(switches.length, 4, 'the three approval rows plus the long task row')
+  assert.deepEqual(switches.map((n) => n.props['aria-label']), ['审批提醒', '计划评审', '提问', '长任务运行中'])
+  assert.deepEqual(switches.map((n) => n.props['aria-checked']), ['true', 'true', 'true', 'true'])
   switches.forEach((n) => n.props.onClick())
-  assert.deepEqual(calls, [['approval', false], ['plan-review', false], ['question', false]])
-  assert.equal(JSON.stringify(tree).includes('长任务运行中'), false, 'the long-task row is left for a later slice')
+  assert.deepEqual(calls, [['approval', false], ['plan-review', false], ['question', false], ['longtask', false]])
+  assert.equal(JSON.stringify(tree).includes('长任务运行中'), true, 'the long-task row arrives in this slice')
 })
 
 test('the settings overview counts the three real event switches as 3 / 3', () => {
@@ -1855,8 +1858,8 @@ test('the settings overview counts the three real event switches as 3 / 3', () =
     previewNative: () => {},
   }))
   const nodes = collectNodes(tree)
-  const stat = nodes.find((n) => n.props?.className === 'ding-stat-value' && (n.children || []).join('') === '3 / 3')
-  assert.ok(stat, 'all three event switches on: 3 / 3, not a made-up / 4')
+  const stat = nodes.find((n) => n.props?.className === 'ding-stat-value' && (n.children || []).join('') === '4 / 4')
+  assert.ok(stat, 'all four event switches on: 4 / 4')
 })
 
 
@@ -1896,5 +1899,497 @@ test('the approval native notification uses the same badge and {toolName} messag
   } finally {
     globalThis.Notification = previousNotification
     globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+/* ── long task running reminder (#18) ─────────────────────────────── */
+
+function withFakeNow(start = 1000000) {
+  const realNow = Date.now
+  let current = start
+  Date.now = () => current
+  return {
+    get now() { return current },
+    advance(ms) { current += ms },
+    restore() { Date.now = realNow },
+  }
+}
+
+function longtaskLive(h) {
+  return h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().filter((t) => t.kind === 'longtask' && !t.leaving)
+}
+
+test('a continuous running segment reminds once at the long task threshold', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(599999)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 0, 'nothing before the threshold')
+    clock.advance(1)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    let live = longtaskLive(h)
+    assert.equal(live.length, 1, 'one reminder when the threshold is reached')
+    assert.equal(live[0].sessionId, 's1')
+    const firstKey = live[0].key
+    clock.advance(1200000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    live = longtaskLive(h)
+    assert.equal(live.length, 1)
+    assert.equal(live[0].key, firstKey, 'one reminder per continuous running segment')
+    h.setStatus(new Map([['s1', IDLE]]))
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(599999)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h)[0].key, firstKey, 'false cleared the timer: no reminder before another full threshold')
+    clock.advance(1)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    live = longtaskLive(h)
+    assert.equal(live.length, 1)
+    assert.notEqual(live[0].key, firstKey, 'a new running segment reminds again')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('a pending interaction freezes the long task timer and resumes without resetting', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(300000)
+    h.setStatus(new Map([['s1', ASKING]]))
+    clock.advance(900000)
+    h.setStatus(new Map([['s1', ASKING]]))
+    assert.equal(longtaskLive(h).length, 0, 'pending pauses the long task clock and never reminds')
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(299999)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 0, 'the frozen 5 minutes are kept, not restarted')
+    clock.advance(1)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 1, 'after the answer the same accumulated time continues')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('a pending interaction at the threshold defers the long task reminder until it clears', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', ASKING]]))
+    assert.equal(longtaskLive(h).length, 0, 'pending at the threshold does not remind while pending')
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 1, 'clearing the pending state re-judges at the current accumulated time')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('a fresh page load restarts the long task timer and never uses sessionStorage', () => {
+  storage.delete('dsh-ding.settings.v1')
+  assert.equal(SOURCE.includes('sessionStorage'), false, 'the timer lives in memory only')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(590000)
+    const reloaded = loadBundle()
+    const h2 = makeCtx()
+    reloaded.apply(h2.ctx)
+    h2.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h2).length, 0, 'a reload that sees running starts the timer from zero')
+    clock.advance(10000)
+    h2.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h2).length, 0, 'the old page timing does not carry over')
+    clock.advance(590000)
+    h2.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h2).length, 1, 'the fresh timer reaches its threshold after the full wait')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('every session keeps its own long task timer', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(300000)
+    h.setStatus(new Map([['s1', RUNNING], ['s2', RUNNING]]))
+    clock.advance(300000)
+    h.setStatus(new Map([['s1', RUNNING], ['s2', RUNNING]]))
+    let live = longtaskLive(h)
+    assert.deepEqual(live.map((t) => t.sessionId), ['s1'], 's1 reaches its threshold first')
+    clock.advance(300000)
+    h.setStatus(new Map([['s1', RUNNING], ['s2', RUNNING]]))
+    live = longtaskLive(h)
+    assert.deepEqual(live.map((t) => t.sessionId).sort(), ['s1', 's2'], 's2 has its own independent timer')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('the long task reminder uses the default Chinese longtask copy and its elapsed duration', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    const toasts = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot()
+    const toast = toasts.find((t) => t.kind === 'longtask')
+    assert.equal(toast.detail.durationMs, 600000, 'duration comes from this timer')
+    const nodes = collectNodes(renderTree(h.entry('shell.overlay').Component({ useToasts: (sel) => sel(toasts) })))
+    const card = nodes.find((n) => typeof n.props?.className === 'string' && n.props.className.includes('ding-toast'))
+    assert.equal(card.props['data-kind'], 'longtask')
+    assert.equal(nodes.find((n) => n.props?.className === 'ding-badge').children.join(''), '长任务运行中')
+    assert.equal(nodes.find((n) => n.props?.className === 'ding-msg').children.join(''), '这轮任务已运行 10 分钟，还在继续')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('the long task reminder has the default English longtask copy', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousNavigator = globalThis.navigator
+  globalThis.navigator = { language: 'en-US' }
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    const toasts = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot()
+    const nodes = collectNodes(renderTree(h.entry('shell.overlay').Component({ useToasts: (sel) => sel(toasts) })))
+    assert.equal(nodes.find((n) => n.props?.className === 'ding-badge').children.join(''), 'Long task running')
+    assert.equal(nodes.find((n) => n.props?.className === 'ding-msg').children.join(''), 'This run has been going for 10 minutes and is still running')
+  } finally {
+    clock.restore()
+    globalThis.navigator = previousNavigator
+  }
+})
+
+test('the long task reminder reuses the done double chime', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousAudio = globalThis.window.AudioContext
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  globalThis.window.AudioContext = FakeAudioContext
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(instances.length, 1)
+    assert.deepEqual(instances[0].oscillators.map((o) => o.frequency.value), [987.77, 1318.51], 'the two-note done chime')
+  } finally {
+    globalThis.window.AudioContext = previousAudio
+    clock.restore()
+  }
+})
+
+test('a visible page still gets the long task toast and chime while the native notification waits for an inactive page', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousAudio = globalThis.window.AudioContext
+  const previousNotification = globalThis.Notification
+  const previousHasFocus = globalThis.document.hasFocus
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  const calls = []
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.Notification = class FakeNotification {
+    static permission = 'granted'
+    constructor(title, options) { calls.push({ title, options }) }
+    close() {}
+  }
+  globalThis.document.hasFocus = () => true
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 1, 'visible page: the toast still shows')
+    assert.equal(instances.length, 1, 'visible page: the chime still plays')
+    assert.equal(calls.length, 0, 'visible page: no system notification')
+
+    globalThis.document.hasFocus = () => false
+    const mod2 = loadBundle()
+    const h2 = makeCtx()
+    mod2.apply(h2.ctx)
+    h2.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h2.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(calls.length, 1, 'inactive page: the native notification fires')
+    assert.equal(calls[0].options.body, '长任务运行中 — 这轮任务已运行 10 分钟，还在继续')
+  } finally {
+    globalThis.window.AudioContext = previousAudio
+    globalThis.Notification = previousNotification
+    globalThis.document.hasFocus = previousHasFocus
+    clock.restore()
+  }
+})
+
+test('the longtask event switch is a boolean setting that defaults to true', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section').options.inject().hooks.settings.getSnapshot()
+  assert.equal(settings.longtask, true)
+  assert.equal(typeof settings.longtask, 'boolean')
+})
+
+test('turning off the longtask event switch stops the whole long task announcement', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousAudio = globalThis.window.AudioContext
+  const previousHasFocus = globalThis.document.hasFocus
+  const previousNotification = globalThis.Notification
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  let notificationCalls = 0
+  globalThis.window.AudioContext = FakeAudioContext
+  globalThis.document.hasFocus = () => false
+  globalThis.Notification = class FakeNotification {
+    static permission = 'granted'
+    constructor() { notificationCalls += 1 }
+    close() {}
+  }
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.entry('settings.section').options.inject().setSetting('longtask', false)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 0, 'no toast for a disabled longtask event')
+    assert.equal(instances.length, 0, 'no chime for a disabled longtask event')
+    assert.equal(notificationCalls, 0, 'no system notification for a disabled longtask event')
+  } finally {
+    globalThis.window.AudioContext = previousAudio
+    globalThis.document.hasFocus = previousHasFocus
+    globalThis.Notification = previousNotification
+    clock.restore()
+  }
+})
+
+test('longtaskThresholdMs defaults to 600000 and accepts only integers from 60000 to 7200000', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  const read = () => face.hooks.settings.getSnapshot().longtaskThresholdMs
+  assert.equal(read(), 600000)
+  for (const bad of [0, 59999, 7200001, 1.5, '600000', null]) {
+    face.setSetting('longtaskThresholdMs', bad)
+    assert.equal(read(), 600000, 'rejected ' + String(bad))
+  }
+  face.setSetting('longtaskThresholdMs', 60000)
+  assert.equal(read(), 60000, 'the 1 minute lower bound is accepted')
+  face.setSetting('longtaskThresholdMs', 7200000)
+  assert.equal(read(), 7200000, 'the 120 minute upper bound is accepted')
+})
+
+test('the settings events screen adds the long task row with its switch and minute threshold input', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (k, v) => calls.push([k, v]),
+    previewNative: () => {},
+    initialCategory: 'events',
+  }))
+  const nodes = collectNodes(tree)
+  const switches = nodes.filter((n) => n.type === 'button' && n.props.role === 'switch')
+  assert.equal(switches.length, 4)
+  assert.deepEqual(switches.map((n) => n.props['aria-label']), ['审批提醒', '计划评审', '提问', '长任务运行中'])
+  assert.deepEqual(switches.map((n) => n.props['aria-checked']), ['true', 'true', 'true', 'true'])
+  switches.forEach((n) => n.props.onClick())
+  assert.deepEqual(calls, [['approval', false], ['plan-review', false], ['question', false], ['longtask', false]])
+  const input = nodes.find((n) => n.type === 'input' && n.props.type === 'number')
+  assert.ok(input, 'the long task row has a numeric minute input')
+  assert.equal(input.props.min, 1)
+  assert.equal(input.props.max, 120)
+  assert.equal(input.props.step, 1)
+  assert.equal(input.props.value, '10')
+  assert.ok(JSON.stringify(tree).includes('阈值'))
+  assert.ok(JSON.stringify(tree).includes('分钟'))
+  assert.ok(JSON.stringify(tree).includes('1–120'))
+})
+
+test('the minutes input converts to longtaskThresholdMs and rejects out-of-range minutes', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (k, v) => calls.push([k, v]),
+    previewNative: () => {},
+    initialCategory: 'events',
+  }))
+  const input = collectNodes(tree).find((n) => n.type === 'input' && n.props.type === 'number')
+  input.props.onChange({ target: { value: '3' } })
+  assert.deepEqual(calls, [['longtaskThresholdMs', 180000]])
+  calls.length = 0
+  for (const bad of ['0', '121', '1.5', '']) input.props.onChange({ target: { value: bad } })
+  assert.deepEqual(calls, [])
+})
+
+test('lowering the long task threshold immediately re-judges the running sessions', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(300000)
+    h.entry('settings.section').options.inject().setSetting('longtaskThresholdMs', 300000)
+    const live = longtaskLive(h)
+    assert.equal(live.length, 1, 'the next settings change re-judges at the current accumulated time')
+    assert.equal(live[0].detail.durationMs, 300000)
+  } finally {
+    clock.restore()
+  }
+})
+
+test('raising the long task threshold neither withdraws a sent reminder nor resets the accumulated time', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    const firstKey = longtaskLive(h)[0].key
+    h.entry('settings.section').options.inject().setSetting('longtaskThresholdMs', 1200000)
+    assert.equal(longtaskLive(h).length, 1, 'raising the threshold does not withdraw the sent reminder')
+    assert.equal(longtaskLive(h)[0].key, firstKey)
+  } finally {
+    clock.restore()
+  }
+  const clock2 = withFakeNow()
+  try {
+    storage.delete('dsh-ding.settings.v1')
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock2.advance(300000)
+    h.entry('settings.section').options.inject().setSetting('longtaskThresholdMs', 1200000)
+    clock2.advance(899999)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 0)
+    clock2.advance(1)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 1, 'the accumulated 5 minutes were not reset by the threshold change')
+  } finally {
+    clock2.restore()
+  }
+})
+
+test('an undefined running value is unknown, not false, for the long task timer', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(500000)
+    h.setStatus(new Map([['s1', { running: undefined, pendingInteraction: undefined, completionUnread: false }]]))
+    assert.equal(longtaskLive(h).length, 0)
+    assert.equal(h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().filter((t) => t.kind === 'done' && !t.leaving).length, 0, 'unknown is not a finished run either')
+    clock.advance(100000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 1, 'unknown neither cleared nor reset the timer')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('a session first seen mid-run starts its long task timer from the first snapshot', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    h.setStatus(new Map())
+    clock.advance(123456)
+    h.setStatus(new Map([['s9', RUNNING]]))
+    clock.advance(599999)
+    h.setStatus(new Map([['s9', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 0)
+    clock.advance(1)
+    h.setStatus(new Map([['s9', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 1)
+  } finally {
+    clock.restore()
+  }
+})
+
+test('the toast and sound channel switches still gate long task reminders', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousAudio = globalThis.window.AudioContext
+  const { FakeAudioContext, instances } = makeFakeAudioContextClass()
+  globalThis.window.AudioContext = FakeAudioContext
+  const clock = withFakeNow()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    face.setSetting('toast', false)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    clock.advance(600000)
+    h.setStatus(new Map([['s1', RUNNING]]))
+    assert.equal(longtaskLive(h).length, 0, 'toast channel off: no long task toast')
+    assert.equal(instances.length, 1, 'the chime channel is still allowed')
+  } finally {
+    globalThis.window.AudioContext = previousAudio
+    clock.restore()
   }
 })

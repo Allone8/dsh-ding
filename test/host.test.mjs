@@ -1115,3 +1115,25 @@ test('normalizeSettings accepts the three event switches and rejects non-boolean
     assert.throws(() => host.__internals.normalizeSettings({ ...base, question: value }), /invalid settings value: question/)
   }
 })
+
+test('the settings defaults include the longtask switch and the 600000 threshold', () => {
+  const defaults = host.__internals.DEFAULT_SETTINGS
+  assert.equal(defaults.longtask, true)
+  assert.equal(typeof defaults.longtask, 'boolean')
+  assert.equal(defaults.longtaskThresholdMs, 600000)
+  assert.equal(Number.isInteger(defaults.longtaskThresholdMs), true)
+})
+
+test('normalizeSettings accepts longtaskThresholdMs only within the 60000-7200000 range', () => {
+  const base = host.__internals.DEFAULT_SETTINGS
+  for (const value of [60000, 600000, 7200000]) {
+    assert.equal(host.__internals.normalizeSettings({ ...base, longtaskThresholdMs: value }).longtaskThresholdMs, value)
+  }
+  for (const value of [0, 59999, 7200001, 1.5, '600000', null]) {
+    assert.throws(() => host.__internals.normalizeSettings({ ...base, longtaskThresholdMs: value }), /invalid settings value: longtaskThresholdMs/)
+  }
+  const filled = host.__internals.normalizeSettings({})
+  assert.equal(filled.longtask, true, 'a missing longtask switch defaults to true')
+  assert.equal(filled.longtaskThresholdMs, 600000, 'a missing threshold defaults to ten minutes')
+  assert.throws(() => host.__internals.normalizeSettings({ ...base, longtask: 1 }), /invalid settings value: longtask/)
+})

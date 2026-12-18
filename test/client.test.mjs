@@ -1108,6 +1108,14 @@ test('native notifications retain strong refs by tag and log full lifecycle even
 
 /* ── persistent settings, migration and the variant-B shell ─────────── */
 
+const BLANK_TEMPLATES = {
+  done: { title: '', body: '' },
+  approval: { title: '', body: '' },
+  'plan-review': { title: '', body: '' },
+  question: { title: '', body: '' },
+  longtask: { title: '', body: '' },
+}
+
 const SETTINGS_DEFAULTS = {
   toast: true,
   native: true,
@@ -1120,6 +1128,7 @@ const SETTINGS_DEFAULTS = {
   question: true,
   longtask: true,
   longtaskThresholdMs: 600000,
+  templates: BLANK_TEMPLATES,
 }
 
 function settingsHttp(status, body) {
@@ -1684,6 +1693,227 @@ test('approval displayReason follows the UI locale and falls back to en', () => 
     globalThis.navigator = previousNavigator
   }
 })
++test('the settings templates screen has five event tabs, both fields, counters and the variable whitelist', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+    initialCategory: 'templates',
+  }))
+  const nodes = collectNodes(tree)
+  assert.equal(nodes.find((n) => n.props?.['data-panel'] === 'templates')?.props['data-panel'], 'templates', 'the templates panel is active')
+  const tabs = nodes.filter((n) => n.props?.role === 'tab')
+  assert.deepEqual(tabs.map((n) => n.children.join('')), ['任务结束', '审批提醒', '计划评审', '提问', '长任务运行中'])
+  assert.deepEqual(tabs.map((n) => n.props['data-template-tab']), ['done', 'approval', 'plan-review', 'question', 'longtask'])
+  assert.equal(tabs[0].props['aria-selected'], 'true', 'the first event tab is selected by default')
+  assert.ok(nodes.some((n) => n.type === 'input' && n.props['data-template-field'] === 'title'), 'the title template input')
+  assert.ok(nodes.some((n) => n.type === 'textarea' && n.props['data-template-field'] === 'body'), 'the body template textarea')
+  const text = JSON.stringify(tree)
+  for (const variable of ['{sessionTitle}', '{event}', '{time}', '{projectName}', '{toolName}', '{duration}', '{sessionId}']) {
+    assert.ok(text.includes(variable), 'the whitelist names ' + variable)
+  }
+  assert.ok(text.includes('0 / 80'), 'the title counter format')
+  assert.ok(text.includes('0 / 200'), 'the body counter format')
+  assert.ok(text.includes('标题模板') && text.includes('正文模板'))
+  assert.ok(text.includes('未知变量'))
+  assert.ok(text.includes('恢复默认文案'))
+  assert.ok(text.includes('toolName 仅审批') && text.includes('duration 仅长任务'))
+})
+
+test('the settings templates screen shows the active event template and its character counters', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  setTemplate(face, 'approval', '批准 {toolName}', '请批准 {sessionTitle}')
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+    initialCategory: 'templates',
+    initialTemplateTab: 'approval',
+  }))
+  const nodes = collectNodes(tree)
+  const input = nodes.find((n) => n.type === 'input' && n.props['data-template-field'] === 'title')
+  const textarea = nodes.find((n) => n.type === 'textarea' && n.props['data-template-field'] === 'body')
+  assert.equal(input.props.value, '批准 {toolName}')
+  assert.equal(textarea.props.value, '请批准 {sessionTitle}')
+  assert.ok(JSON.stringify(tree).includes(Array.from('批准 {toolName}').length + ' / 80'))
+  assert.ok(JSON.stringify(tree).includes(Array.from('请批准 {sessionTitle}').length + ' / 200'))
+  const tabs = nodes.filter((n) => n.props?.role === 'tab')
+  assert.equal(tabs[1].props['aria-selected'], 'true')
+})
+
+test('the settings templates screen saves an edited template through setSetting', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (name, value) => calls.push([name, value]),
+    previewNative: () => {},
+    initialCategory: 'templates',
+  }))
+  const nodes = collectNodes(tree)
+  const input = nodes.find((n) => n.type === 'input' && n.props['data-template-field'] === 'title')
+  input.props.onChange({ target: { value: '新标题 {sessionTitle}' } })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'templates')
+  assert.deepEqual(calls[0][1].done, { title: '新标题 {sessionTitle}', body: '' })
+  calls.length = 0
+  const textarea = nodes.find((n) => n.type === 'textarea' && n.props['data-template-field'] === 'body')
+  textarea.props.onChange({ target: { value: '新正文' } })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0][1].done, { title: '', body: '新正文' })
+})
+
+test('the settings templates screen refuses an unknown variable edit and shows the red message', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const calls = []
+  const good = face.hooks.settings.getSnapshot()
+  const invalid = JSON.parse(JSON.stringify(good))
+  invalid.templates.done = { title: '坏 {bogus}', body: '' }
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(invalid),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (name, value) => calls.push([name, value]),
+    previewNative: () => {},
+    initialCategory: 'templates',
+  }))
+  const err = collectNodes(tree).find((n) => String(n.props?.className).includes('ding-template-error'))
+  assert.ok(err, 'the field carries a red error element')
+  assert.ok(err.children.join('').includes('未知变量 {bogus}'))
+  const input = collectNodes(tree).find((n) => n.type === 'input' && n.props['data-template-field'] === 'title')
+  input.props.onChange({ target: { value: '又坏 {nope}' } })
+  assert.deepEqual(calls, [], 'an edit with an unknown variable is not saved')
+  assert.match(mod.__internals.CSS, /\.ding-template-error\{[^}]*state-error-primary/)
+})
+
+test('the settings templates screen restores the active event template to the default copy', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  setTemplate(face, 'done', '自定义标题', '自定义正文')
+  const calls = []
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: (name, value) => calls.push([name, value]),
+    previewNative: () => {},
+    initialCategory: 'templates',
+  }))
+  const button = collectNodes(tree).find((n) => n.type === 'button' && n.children.join('') === '恢复默认文案')
+  assert.ok(button, 'the restore-default button exists')
+  button.props.onClick()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'templates')
+  assert.deepEqual(calls[0][1].done, { title: '', body: '' })
+})
+
+test('the settings overview counts how many event templates are still at the default copy', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const props = {
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+  }
+  let values = collectNodes(renderTree(settings.Component(props))).filter((n) => n.props?.className === 'ding-stat-value').map((n) => n.children.join(''))
+  assert.ok(values.includes('5 / 5'), 'all five templates are at the default copy')
+  setTemplate(face, 'done', '自定义', '')
+  values = collectNodes(renderTree(settings.Component(props))).filter((n) => n.props?.className === 'ding-stat-value').map((n) => n.children.join(''))
+  assert.ok(values.includes('4 / 5'), 'one customized template is no longer default')
+})
++test('projectName falls back to the cwd basename when no workspace title matches', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  templateFixture(h, { s1: { displayTitle: 'S', cwd: 'C:/Users/me/项目乙/' } }, [])
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  setTemplate(face, 'done', '{projectName}', '{projectName}')
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const toast = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().find((t) => t.kind === 'done' && !t.leaving)
+  assert.equal(toast.title, '项目乙')
+  assert.equal(toast.body, '项目乙')
+})
+
+test('an orphan or unclosed brace is ordinary text, not an unknown variable', () => {
+  const mod = loadBundle()
+  assert.deepEqual(mod.__internals.templateUnknownVariables('孤立 { 和未闭合 {sessionTitle'), [])
+  assert.deepEqual(mod.__internals.templateUnknownVariables('{sessionTitle} 正常'), [])
+  assert.equal(mod.__internals.applyTemplateText('a { b / {sessionTitle}', { sessionTitle: 'T' }, 'fallback', 80), 'a { b / T')
+})
+
+test('a custom template reaches the host notification payload with the same title and body', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  const fetches = []
+  const previousNavigator = globalThis.navigator
+  const previousLocation = globalThis.window.location
+  const previousFetch = globalThis.fetch
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.navigator = { language: 'zh-CN', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+  globalThis.window.location = { protocol: 'dsh-app:', hostname: 'app' }
+  globalThis.document.hasFocus = () => false
+  globalThis.fetch = (input, init) => {
+    fetches.push({ input, init })
+    if (input === '/dsh-ding/notify') return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, shown: true, tag: 't', lifetimeMs: 8000 }) })
+    if (input === '/dsh-ding/settings') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 1 }) })
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    await settleAsync()
+    const face = h.entry('settings.section').options.inject()
+    setTemplate(face, 'done', '自定义标题 {sessionTitle}', '自定义正文 {event}')
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    await settleAsync()
+    const call = fetches.find((entry) => entry.input === '/dsh-ding/notify')
+    assert.ok(call, 'the host notify route was called')
+    const payload = JSON.parse(call.init.body)
+    assert.equal(payload.title, 'DSH · 自定义标题 s1')
+    assert.equal(payload.body, '任务结束 — 自定义正文 任务结束')
+  } finally {
+    globalThis.navigator = previousNavigator
+    globalThis.window.location = previousLocation
+    globalThis.fetch = previousFetch
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+
 
 test('approval message falls back from displayReason to reason and then to the bare toolName', () => {
   storage.delete('dsh-ding.settings.v1')
@@ -2391,5 +2621,246 @@ test('the toast and sound channel switches still gate long task reminders', () =
   } finally {
     globalThis.window.AudioContext = previousAudio
     clock.restore()
+  }
+})
++/* ── notification templates (#19) ─────────────────────────────────── */
+
+test('the settings defaults include a templates key with five blank event slots', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section').options.inject().hooks.settings.getSnapshot()
+  assert.deepEqual(settings.templates, BLANK_TEMPLATES, 'done / approval / plan-review / question / longtask, each title and body blank')
+})
+
+test('setSetting accepts a templates object and rejects one with an unknown variable', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  const templates = JSON.parse(JSON.stringify(BLANK_TEMPLATES))
+  templates.done = { title: '完成 {sessionTitle}', body: '{event} 完事' }
+  face.setSetting('templates', templates)
+  assert.deepEqual(face.hooks.settings.getSnapshot().templates.done, { title: '完成 {sessionTitle}', body: '{event} 完事' })
+  const before = JSON.stringify(face.hooks.settings.getSnapshot().templates)
+  const bad = JSON.parse(JSON.stringify(templates))
+  bad.done.title = '坏 {bogus}'
+  face.setSetting('templates', bad)
+  assert.equal(JSON.stringify(face.hooks.settings.getSnapshot().templates), before, 'a template with an unknown variable is refused')
+  assert.deepEqual(mod.__internals.templateUnknownVariables('{sessionTitle} {Bogus} {Bogus} {toolName}'), ['Bogus'])
+})
+
+test('normalizeTemplateSettings accepts all five slots and rejects malformed or unknown template data', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const normalize = mod.__internals.normalizeTemplateSettings
+  const ok = JSON.parse(JSON.stringify(BLANK_TEMPLATES))
+  ok.approval.title = '批准 {toolName}'
+  assert.deepEqual(normalize(ok).approval, { title: '批准 {toolName}', body: '' })
+  assert.deepEqual(normalize({}).done, { title: '', body: '' }, 'missing slots fill with blank defaults')
+  assert.equal(normalize(null), null)
+  assert.equal(normalize([]), null)
+  assert.equal(normalize({ bogus: { title: '', body: '' } }), null, 'unknown event keys are refused')
+  assert.equal(normalize({ done: { title: 1, body: '' } }), null, 'non-string fields are refused')
+  assert.equal(normalize({ done: { title: 'x', body: '', extra: '' } }), null, 'unknown template fields are refused')
+  const longTitle = '字'.repeat(81)
+  assert.equal(normalize({ done: { title: longTitle, body: '' } }), null, 'a title over 80 code points is refused')
+  const longBody = '字'.repeat(201)
+  assert.equal(normalize({ done: { title: '', body: longBody } }), null, 'a body over 200 code points is refused')
+  assert.ok(normalize({ done: { title: '字'.repeat(80), body: '字'.repeat(200) } }), 'the exact code-point caps are accepted')
+})
+
+function templateFixture(h, byId, workspacesItems) {
+  h.ctx.get = (name) => {
+    if (name === 'sessions') return { list: { getSnapshot: () => ({ ids: Object.keys(byId), byId }) } }
+    if (name === 'workspaces') return { list: { getSnapshot: () => ({ items: workspacesItems || [] }) } }
+    return undefined
+  }
+}
+
+function setTemplate(face, event, title, body) {
+  const next = JSON.parse(JSON.stringify(face.hooks.settings.getSnapshot().templates))
+  next[event] = { title, body }
+  face.setSetting('templates', next)
+}
+
+function hhmmOf(ms) {
+  const d = new Date(ms)
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+}
+
+test('a custom done template renders all seven whitelist variables', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const clock = withFakeNow(new Date(2026, 0, 1, 9, 5).getTime())
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    templateFixture(h, { s1: { displayTitle: '我的会话', cwd: 'C:\\work\\proj' } }, [{ workspaceId: 'w1', title: '项目甲', sessionIds: ['s1'] }])
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    setTemplate(face, 'done', '{sessionTitle}|{event}|{time}|{projectName}|{toolName}|{duration}|{sessionId}', '正文 {sessionTitle}')
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    const toast = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().find((t) => t.kind === 'done' && !t.leaving)
+    assert.equal(toast.title, '我的会话|任务结束|' + hhmmOf(clock.now) + '|项目甲|||s1')
+    assert.equal(toast.body, '正文 我的会话')
+    const nodes = collectNodes(renderTree(h.entry('shell.overlay').Component({ useToasts: (sel) => sel(h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot()) })))
+    assert.equal(nodes.find((n) => n.props?.className === 'ding-title').children.join(''), toast.title)
+    assert.equal(nodes.find((n) => n.props?.className === 'ding-msg').children.join(''), '正文 我的会话')
+  } finally {
+    clock.restore()
+  }
+})
+
+test('template text keeps newlines and literal braces, and does not HTML-escape text', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  setTemplate(face, 'done', '第一行\n第二行 {原样} <b>&', '正文 <i>&')
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const toast = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().find((t) => t.kind === 'done' && !t.leaving)
+  assert.equal(toast.title, '第一行\n第二行 {原样} <b>&')
+  assert.equal(toast.body, '正文 <i>&')
+})
+
+test('template variable names are case sensitive and non-whitelist placeholders stay literal at render', () => {
+  const mod = loadBundle()
+  assert.deepEqual(mod.__internals.templateUnknownVariables('{SessionTitle} {sessiontitle} {sessionTitle}'), ['SessionTitle', 'sessiontitle'])
+  const vars = mod.__internals.templateVariableValues('done', 's1', undefined, mod.__internals.copy())
+  assert.equal(vars.sessionTitle, 's1')
+  assert.equal(vars.SessionTitle, undefined)
+  assert.equal(mod.__internals.applyTemplateText('{sessionTitle}/{SessionTitle}/{nope}', { sessionTitle: 'T' }, 'fallback', 80), 'T/{SessionTitle}/{nope}')
+})
+
+test('toolName is only provided to approval templates and duration only to longtask templates', () => {
+  const mod = loadBundle()
+  const c = mod.__internals.copy()
+  const approval = mod.__internals.templateVariableValues('approval', 's1', { toolName: 'Bash', durationMs: 600000 }, c)
+  assert.equal(approval.toolName, 'Bash')
+  assert.equal(approval.duration, '')
+  const longtask = mod.__internals.templateVariableValues('longtask', 's1', { toolName: 'Bash', durationMs: 600000 }, c)
+  assert.equal(longtask.toolName, '')
+  assert.equal(longtask.duration, '10 分钟')
+  assert.equal(mod.__internals.templateVariableValues('question', 's1', { toolName: 'Bash' }, c).toolName, '')
+})
+
+test('blank and whitespace-only templates fall back to the event default copy', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  setTemplate(face, 'done', '   ', ' \n\t ')
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const toast = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().find((t) => t.kind === 'done' && !t.leaving)
+  assert.equal(toast.title, 's1', 'blank title falls back to the default title')
+  assert.equal(toast.body, '这轮任务跑完了，回来看结果', 'blank body falls back to the default copy')
+})
+
+test('a template that renders to whitespace falls back to the event default', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  setTemplate(face, 'done', ' {toolName} ', ' {duration} ')
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const toast = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().find((t) => t.kind === 'done' && !t.leaving)
+  assert.equal(toast.title, 's1')
+  assert.equal(toast.body, '这轮任务跑完了，回来看结果')
+})
+
+test('rendered template titles stop at 80 code points and bodies at 200 with an ellipsis', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  templateFixture(h, { s1: { displayTitle: '😀'.repeat(300) } })
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  setTemplate(face, 'done', '{sessionTitle}', '{sessionTitle}')
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  const toast = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot().find((t) => t.kind === 'done' && !t.leaving)
+  assert.equal(Array.from(toast.title).length, 80, 'title cap is 80 Unicode code points')
+  assert.equal(toast.title.endsWith('…'), true)
+  assert.equal(Array.from(toast.body).length, 200, 'body cap is 200 Unicode code points')
+  assert.equal(toast.body.endsWith('…'), true)
+  assert.ok(toast.title.includes('😀'), 'surrogate pairs are never split')
+})
+
+test('a custom template drives the in-app toast and the Web Notification with the same title and body', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const calls = []
+  const previousNotification = globalThis.Notification
+  const previousHasFocus = globalThis.document.hasFocus
+  globalThis.Notification = class FakeNotification {
+    static permission = 'granted'
+    constructor(title, options) { calls.push({ title, options }) }
+    close() {}
+  }
+  globalThis.document.hasFocus = () => false
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    setTemplate(face, 'done', '自定义标题 {sessionTitle}', '自定义正文 {event}')
+    h.setStatus(new Map([['s1', RUNNING]]))
+    h.setStatus(new Map([['s1', IDLE]]))
+    const toasts = h.entry('shell.overlay').options.inject().hooks.toasts.getSnapshot()
+    const toast = toasts.find((t) => t.kind === 'done' && !t.leaving)
+    assert.equal(toast.title, '自定义标题 s1')
+    assert.equal(toast.body, '自定义正文 任务结束')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].title, 'DSH · 自定义标题 s1', 'the DSH prefix stays fixed decoration')
+    assert.equal(calls[0].options.body, '任务结束 — 自定义正文 任务结束', 'the badge prefix stays, the body template comes after it')
+  } finally {
+    globalThis.Notification = previousNotification
+    globalThis.document.hasFocus = previousHasFocus
+  }
+})
+
+test('template selection is per event with no global fallback or inheritance', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const face = h.entry('settings.section').options.inject()
+  setTemplate(face, 'done', 'DONE-T', 'DONE-B')
+  const c = mod.__internals.copy()
+  assert.equal(mod.__internals.renderNotification('done', 's1', undefined, c).title, 'DONE-T')
+  assert.equal(mod.__internals.renderNotification('approval', 's1', { toolName: 'Bash' }, c).title, 's1')
+  const all = JSON.parse(JSON.stringify(face.hooks.settings.getSnapshot().templates))
+  for (const event of ['done', 'approval', 'plan-review', 'question', 'longtask']) all[event] = { title: event + '-T', body: event + '-B' }
+  face.setSetting('templates', all)
+  for (const event of ['done', 'approval', 'plan-review', 'question', 'longtask']) {
+    const rendered = mod.__internals.renderNotification(event, 's1', { toolName: 'Bash', durationMs: 600000 }, c)
+    assert.equal(rendered.title, event + '-T')
+    assert.equal(rendered.body, event + '-B')
+  }
+})
+
+test('template text is one shared string across locales while a blank fallback follows the locale copy', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const previousNavigator = globalThis.navigator
+  globalThis.navigator = { language: 'en-US' }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    setTemplate(face, 'done', 'My title', 'My body')
+    assert.equal(mod.__internals.renderNotification('done', 's1', undefined, mod.__internals.copy()).title, 'My title', 'template text does not translate')
+    setTemplate(face, 'done', '', '')
+    assert.equal(mod.__internals.renderNotification('done', 's1', undefined, mod.__internals.copy()).body, 'This run has ended — come see the results', 'blank falls back to the en COPY')
+  } finally {
+    globalThis.navigator = previousNavigator
   }
 })

@@ -3613,6 +3613,35 @@ test('a host-unavailable export builds the same envelope from the in-memory sett
   }
 })
 
+test('a host-unavailable export with a custom sound passes its own import validation', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLocation = withSettingsLocation()
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = () => Promise.reject(new Error('host unreachable'))
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+    face.setSetting('customSound', { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+    const result = await mod.__internals.obtainSettingsExportDocument()
+    assert.equal(result.ok, true)
+    const document = result.document
+    assert.ok(document.customSoundFile && typeof document.customSoundFile === 'object', 'the degraded export fills customSoundFile from the in-memory customSound metadata')
+    assert.equal(document.customSoundFile.name, '我的铃声.wav')
+    const validation = mod.__internals.validateSettingsImportDocument(document)
+    assert.equal(validation.ok, true, 'the degraded export passes the same strict import validator')
+    assert.deepEqual(validation.settings.customSound, { name: '我的铃声.wav', file: 'dsh-ding-sound-abc.wav' })
+    assert.equal(mod.__internals.validateCustomSoundBytes(Buffer.from(document.customSoundFile.dataBase64, 'base64')).ok, true)
+  } finally {
+    globalThis.fetch = previousFetch
+    restoreLocation()
+  }
+})
+
 test('an unreadable or non-JSON import file reports a role=alert error in place without posting', async () => {
   storage.delete('dsh-ding.settings.v1')
   storage.delete('dsh-ding-settings-migrated')

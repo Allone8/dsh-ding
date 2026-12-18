@@ -21,7 +21,7 @@
 dsh-ding/
   package.json          # 包身份 + dsh.bundle / dsh.client 声明
   cordis.patch.yml      # carrier bundle：挂载 Loader 行
-  lib/index.js          # host 半：挂载 focus/sound/sound-custom/notify/dismiss/settings 路由与宿主设置文档
+  lib/index.js          # host 半：挂载 focus/sound/sound-custom/notify/dismiss/settings 与 settings/export、settings/import 路由及宿主设置文档
   lib/client.js         # client 半：弹窗 + 设置页 + 系统通知 + WebAudio 兜底
   test/client.test.mjs  # 客户端 headless 测试
   test/host.test.mjs    # 宿主路由、WAV 音频与平台降级测试
@@ -153,6 +153,8 @@ localStorage.removeItem("dsh-ding.settings.v1")
 
 不删也无害（它只是镜像缓存）。
 
+设置页最底部有「导入 / 导出设置」区块：可把当前设置（含自定义铃声 base64）导出为单个 `dsh-ding-settings-YYYYMMDD-HHmm.json`，或导入同样格式的文件整份覆盖（先确认、失败就地报错；宿主不可用的 localStorage 降级态也可用）。
+
 ---
 
 ## 四、改代码后怎么生效
@@ -180,7 +182,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 200` / `fail 0`。
+也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 238` / `fail 0`。
 
 ---
 

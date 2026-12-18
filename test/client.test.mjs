@@ -3340,3 +3340,584 @@ test('a cleared custom sound returns to the built-in chime at the same volume', 
     globalThis.window.location = previousLocation
   }
 })
+
+
+/* ── #21 settings import / export ─────────────────────────────────────── */
+
+function settingsIoEnvelope(overrides = {}) {
+  return {
+    format: 'dsh-ding-settings',
+    formatVersion: 1,
+    exportedAt: '2026-12-18T03:00:00.000Z',
+    settings: JSON.parse(JSON.stringify(SETTINGS_DEFAULTS)),
+    customSoundFile: null,
+    ...overrides,
+  }
+}
+
+function withIOPanelState(mod, props) {
+  const original = React.useState
+  const slots = []
+  let index = 0
+  React.useState = (initial) => {
+    const i = index++
+    if (!(i in slots)) slots[i] = initial
+    return [slots[i], (value) => { slots[i] = typeof value === 'function' ? value(slots[i]) : value }]
+  }
+  const render = () => { index = 0; return renderTree(mod.__internals.SettingsIOPanel(props)) }
+  try {
+    render()
+  } catch (error) {
+    React.useState = original
+    throw error
+  }
+  return {
+    getTree: render,
+    restore() { React.useState = original },
+  }
+}
+
+function withSettingsIoDownloadDom() {
+  const originalCreate = globalThis.document.createElement
+  const hadBody = Object.prototype.hasOwnProperty.call(globalThis.document, 'body')
+  const originalBody = globalThis.document.body
+  const originalCreateURL = URL.createObjectURL
+  const originalRevokeURL = URL.revokeObjectURL
+  const anchors = []
+  const blobs = []
+  const revoked = []
+  globalThis.document.createElement = (tag) => {
+    if (String(tag).toLowerCase() === 'a') {
+      const anchor = { href: '', download: '', style: {}, clicks: 0, click() { this.clicks += 1 } }
+      anchors.push(anchor)
+      return anchor
+    }
+    return originalCreate(tag)
+  }
+  globalThis.document.body = { appendChild() {}, removeChild() {} }
+  URL.createObjectURL = (blob) => { blobs.push(blob); return 'blob:settings-io-' + blobs.length }
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  return {
+    anchors,
+    blobs,
+    revoked,
+    restore() {
+      globalThis.document.createElement = originalCreate
+      if (hadBody) globalThis.document.body = originalBody
+      else delete globalThis.document.body
+      URL.createObjectURL = originalCreateURL
+      URL.revokeObjectURL = originalRevokeURL
+    },
+  }
+}
+
+test('the settings page has the io panel and the bottom 导入 / 导出设置 entry with both buttons', () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const props = {
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+  }
+  const overview = renderTree(settings.Component(props))
+  const overviewNodes = collectNodes(overview)
+  const bottom = overviewNodes.find((n) => n.props?.['data-io-entry'] === 'true')
+  assert.ok(bottom, 'the bottom 导入 / 导出设置 block is rendered on the default screen')
+  assert.equal(overview.children[overview.children.length - 1].props['data-io-entry'], 'true', 'it is the last block of the page')
+  assert.ok(JSON.stringify(overview).includes('导入 / 导出设置'))
+  assert.ok(overviewNodes.some((n) => n.type === 'button' && n.children.join('') === '导出设置'))
+  assert.ok(overviewNodes.some((n) => n.type === 'button' && n.children.join('') === '导入设置…'))
+  assert.match(mod.__internals.CSS, /\.ding-settings-io-entry\{[^}]*border-top:/, 'the block has a divider above it')
+
+  const io = renderTree(settings.Component({ ...props, initialCategory: 'io' }))
+  const ioNodes = collectNodes(io)
+  assert.ok(ioNodes.find((n) => n.props?.['data-panel'] === 'io'), 'the io category panel is the real screen')
+  assert.ok(JSON.stringify(io).includes('导出设置'))
+  assert.ok(JSON.stringify(io).includes('导入设置…'))
+  assert.equal(JSON.stringify(io).includes('此分类的控件将在后续实施切片中加入。'), false, 'no placeholder remains')
+})
+
+test('the settings import file input accepts .json,application/json', () => {
+  storage.delete('dsh-ding.settings.v1')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  const settings = h.entry('settings.section')
+  const face = settings.options.inject()
+  const tree = renderTree(settings.Component({
+    useSettings: (sel) => sel(face.hooks.settings.getSnapshot()),
+    useSettingsStatus: (sel) => sel(face.hooks.settingsStatus.getSnapshot()),
+    setSetting: () => {},
+    previewNative: () => {},
+    initialCategory: 'io',
+  }))
+  const input = collectNodes(tree).find((n) => n.type === 'input' && n.props.type === 'file')
+  assert.ok(input, 'a file input exists')
+  assert.equal(input.props.accept, '.json,application/json')
+})
+
+test('settingsExportFileName uses the local-time dsh-ding-settings-YYYYMMDD-HHmm.json name', () => {
+  const mod = loadBundle()
+  assert.equal(mod.__internals.settingsExportFileName(new Date(2026, 11, 18, 9, 5)), 'dsh-ding-settings-20261218-0905.json')
+  assert.equal(mod.__internals.settingsExportFileName(new Date(2026, 0, 2, 23, 59)), 'dsh-ding-settings-20260102-2359.json')
+})
+
+test('settingsDiffSummary counts every default settings key and how many differ', () => {
+  const mod = loadBundle()
+  const current = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+  const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+  next.toast = false
+  next.soundVolume = 42
+  assert.deepEqual(mod.__internals.settingsDiffSummary(current, next), { total: Object.keys(SETTINGS_DEFAULTS).length, changed: 2 })
+  assert.deepEqual(mod.__internals.settingsDiffSummary(current, current), { total: 14, changed: 0 })
+})
+
+test('validateSettingsImportDocument accepts a valid v1 envelope and fills missing known keys with defaults', () => {
+  const mod = loadBundle()
+  const result = mod.__internals.validateSettingsImportDocument(settingsIoEnvelope({ settings: { sound: false } }))
+  assert.equal(result.ok, true)
+  assert.equal(result.settings.sound, false)
+  assert.equal(result.settings.toast, true)
+  assert.equal(result.settings.soundVolume, 100)
+  assert.deepEqual(result.settings.templates, BLANK_TEMPLATES)
+})
+
+test('validateSettingsImportDocument rejects wrong format, missing version and newer version with the required messages', () => {
+  const mod = loadBundle()
+  const validate = mod.__internals.validateSettingsImportDocument
+  const wrongFormat = validate(settingsIoEnvelope({ format: 'nope' }))
+  assert.equal(wrongFormat.ok, false)
+  assert.equal(wrongFormat.message, '不是 dsh-ding 的设置文件')
+  const noVersion = settingsIoEnvelope()
+  delete noVersion.formatVersion
+  assert.equal(validate(noVersion).ok, false)
+  const newer = validate(settingsIoEnvelope({ formatVersion: 2 }))
+  assert.equal(newer.ok, false)
+  assert.equal(newer.message, '文件来自更新版本的 dsh-ding，请升级后再导入')
+})
+
+test('validateSettingsImportDocument rejects unknown fields and invalid values with the first field path', () => {
+  const mod = loadBundle()
+  const validate = mod.__internals.validateSettingsImportDocument
+  assert.match(validate(settingsIoEnvelope({ extra: 1 })).message, /document\.extra/)
+  const unknownSetting = settingsIoEnvelope()
+  unknownSetting.settings.bogus = true
+  assert.match(validate(unknownSetting).message, /settings\.bogus/)
+  const badValue = settingsIoEnvelope()
+  badValue.settings.soundVolume = 101
+  const result = validate(badValue)
+  assert.equal(result.ok, false)
+  assert.match(result.message, /settings\.soundVolume/)
+  const badTemplate = settingsIoEnvelope()
+  badTemplate.settings.templates.done.extra = 'x'
+  assert.match(validate(badTemplate).message, /settings\.templates\.done\.extra/)
+})
+
+test('validateSettingsImportDocument accepts an embedded custom sound file and rejects a missing or broken one', () => {
+  const mod = loadBundle()
+  const validate = mod.__internals.validateSettingsImportDocument
+  const wav = makeClientWav({ seconds: 0.05 })
+  const settings = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+  settings.customSound = { name: '旧名.wav', file: 'dsh-ding-sound-abc.wav' }
+  const good = validate(settingsIoEnvelope({ settings, customSoundFile: { name: '我的铃声.wav', dataBase64: wav.toString('base64') } }))
+  assert.equal(good.ok, true)
+  assert.equal(good.settings.customSound.name, '我的铃声.wav')
+  const missing = validate(settingsIoEnvelope({ settings }))
+  assert.equal(missing.ok, false)
+  assert.match(missing.message, /customSoundFile/)
+  const broken = validate(settingsIoEnvelope({ settings, customSoundFile: { name: 'x.wav', dataBase64: '!!!' } }))
+  assert.equal(broken.ok, false)
+  assert.match(broken.message, /customSoundFile\.dataBase64/)
+})
+
+test('the export button fetches the host export envelope and downloads a 2-space JSON blob through an anchor', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  const calls = []
+  const exported = settingsIoEnvelope()
+  globalThis.fetch = (input, init) => {
+    calls.push({ input, init })
+    if (input === '/dsh-ding/settings/export') return settingsHttp(200, exported)
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  const dom = withSettingsIoDownloadDom()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const exportButton = collectNodes(state.getTree()).find((n) => n.props?.['data-io-export'] === 'true')
+      exportButton.props.onClick()
+      await settleAsync(8)
+    } finally {
+      state.restore()
+    }
+    assert.ok(calls.some((c) => c.input === '/dsh-ding/settings/export'))
+    assert.equal(dom.blobs.length, 1)
+    const text = await dom.blobs[0].text()
+    assert.ok(text.includes('\n  "format": "dsh-ding-settings"'), '2-space indent')
+    assert.deepEqual(JSON.parse(text), exported)
+    assert.equal(dom.anchors.length, 1)
+    assert.equal(dom.anchors[0].clicks, 1)
+    assert.match(dom.anchors[0].download, /^dsh-ding-settings-\d{8}-\d{4}\.json$/)
+    assert.deepEqual(dom.revoked, ['blob:settings-io-1'])
+  } finally {
+    dom.restore()
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('a host-unavailable export builds the same envelope from the in-memory settings state', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLocation = withSettingsLocation()
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = () => Promise.reject(new Error('host unreachable'))
+  const dom = withSettingsIoDownloadDom()
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+    face.setSetting('toast', false)
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      collectNodes(state.getTree()).find((n) => n.props?.['data-io-export'] === 'true').props.onClick()
+      await settleAsync(6)
+    } finally {
+      state.restore()
+    }
+    assert.equal(dom.blobs.length, 1)
+    const document = JSON.parse(await dom.blobs[0].text())
+    assert.equal(document.format, 'dsh-ding-settings')
+    assert.equal(document.formatVersion, 1)
+    assert.equal(document.settings.toast, false)
+    assert.equal(document.customSoundFile, null)
+  } finally {
+    dom.restore()
+    globalThis.fetch = previousFetch
+    restoreLocation()
+  }
+})
+
+test('an unreadable or non-JSON import file reports a role=alert error in place without posting', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = (input, init) => { calls.push({ input, init }); return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 }) }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    await settleAsync(4)
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'bad.json', size: 3, text: () => Promise.resolve('{oops') }] } })
+      await settleAsync(6)
+      const nodes = collectNodes(state.getTree())
+      assert.ok(nodes.some((n) => n.props?.role === 'alert' && n.children.join('').includes('不是有效的 JSON')))
+      assert.equal(calls.filter((c) => c.input === '/dsh-ding/settings/import').length, 0)
+      input.props.onChange({ target: { files: [{ name: 'bad.json', size: 3, text: () => Promise.reject(new Error('no read')) }] } })
+      await settleAsync(6)
+      assert.ok(JSON.stringify(state.getTree()).includes('无法读取文件'))
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('an import file for a newer version or wrong format is rejected with its own message in place', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = () => settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    await settleAsync(4)
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      const check = async (doc, expected) => {
+        input.props.onChange({ target: { files: [{ name: 'x.json', size: 10, text: () => Promise.resolve(JSON.stringify(doc)) }] } })
+        await settleAsync(6)
+        assert.ok(JSON.stringify(state.getTree()).includes(expected), expected)
+      }
+      await check(settingsIoEnvelope({ format: 'other' }), '不是 dsh-ding 的设置文件')
+      await check(settingsIoEnvelope({ formatVersion: 2 }), '文件来自更新版本的 dsh-ding')
+      const bad = settingsIoEnvelope()
+      bad.settings.soundVolume = 101
+      await check(bad, 'settings.soundVolume')
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('a valid import file opens a confirm dialog with the N 项中 M 项不同 diff summary and only confirming posts it', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  const calls = []
+  const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+  next.toast = false
+  next.durationMs = 15000
+  globalThis.fetch = (input, init) => {
+    calls.push({ input, init })
+    if (input === '/dsh-ding/settings/import' && init && init.method === 'POST') {
+      return settingsHttp(200, { ok: true, settings: next, revision: 1 })
+    }
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'good.json', size: 100, text: () => Promise.resolve(JSON.stringify(settingsIoEnvelope({ settings: next }))) }] } })
+      await settleAsync(8)
+      let tree = state.getTree()
+      const text = JSON.stringify(tree)
+      assert.ok(text.includes('14 项中 2 项不同'), 'the diff summary: 14 items, 2 different')
+      assert.ok(text.includes('确认导入'))
+      assert.ok(text.includes('取消'))
+      assert.equal(calls.filter((c) => c.input === '/dsh-ding/settings/import').length, 0, 'nothing is posted before confirming')
+      collectNodes(tree).find((n) => n.props?.['data-io-confirm-yes'] === 'true').props.onClick()
+      await settleAsync(10)
+      const posted = calls.filter((c) => c.input === '/dsh-ding/settings/import')
+      assert.equal(posted.length, 1)
+      const body = JSON.parse(posted[0].init.body)
+      assert.equal(body.baseRevision, 0)
+      assert.equal(body.document.format, 'dsh-ding-settings')
+      assert.equal(body.document.settings.toast, false)
+      assert.equal(face.hooks.settings.getSnapshot().toast, false, 'the imported settings are adopted')
+      assert.equal(mod.__internals.getSettingsRevision(), 1)
+      assert.ok(JSON.stringify(state.getTree()).includes('已导入设置'))
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('cancelling the import confirmation sends nothing and leaves the settings alone', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = (input, init) => { calls.push({ input, init }); return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 }) }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+    next.toast = false
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'good.json', size: 100, text: () => Promise.resolve(JSON.stringify(settingsIoEnvelope({ settings: next }))) }] } })
+      await settleAsync(8)
+      collectNodes(state.getTree()).find((n) => n.props?.['data-io-confirm-no'] === 'true').props.onClick()
+      await settleAsync(4)
+      assert.equal(calls.filter((c) => c.input === '/dsh-ding/settings/import').length, 0)
+      assert.equal(face.hooks.settings.getSnapshot().toast, true)
+      assert.equal(JSON.stringify(state.getTree()).includes('data-io-confirm'), false)
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('a stale import (409) adopts the refreshed host document and shows the stale message', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  const fresh = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+  fresh.sound = false
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings/import') return settingsHttp(409, { ok: false, error: 'stale', settings: fresh, revision: 10 })
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+    next.toast = false
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'good.json', size: 100, text: () => Promise.resolve(JSON.stringify(settingsIoEnvelope({ settings: next }))) }] } })
+      await settleAsync(8)
+      collectNodes(state.getTree()).find((n) => n.props?.['data-io-confirm-yes'] === 'true').props.onClick()
+      await settleAsync(10)
+      assert.equal(face.hooks.settings.getSnapshot().sound, false, 'the fresh host document is adopted')
+      assert.equal(mod.__internals.getSettingsRevision(), 10)
+      assert.ok(JSON.stringify(state.getTree()).includes('别处被改过'))
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('an invalid import answer (400) shows its reason inline and leaves settings unchanged', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  const reason = '第 1 项不合法：settings.soundVolume：超出范围'
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings/import') return settingsHttp(400, { ok: false, error: 'invalid', reason })
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+    next.toast = false
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'good.json', size: 100, text: () => Promise.resolve(JSON.stringify(settingsIoEnvelope({ settings: next }))) }] } })
+      await settleAsync(8)
+      collectNodes(state.getTree()).find((n) => n.props?.['data-io-confirm-yes'] === 'true').props.onClick()
+      await settleAsync(10)
+      assert.ok(JSON.stringify(state.getTree()).includes(reason))
+      assert.equal(face.hooks.settings.getSnapshot().toast, true)
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('the localStorage fallback import validates, writes localStorage and reports success', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const restoreLocation = withSettingsLocation()
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = () => Promise.reject(new Error('host unreachable'))
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+    const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+    next.toast = false
+    next.soundVolume = 33
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'good.json', size: 100, text: () => Promise.resolve(JSON.stringify(settingsIoEnvelope({ settings: next }))) }] } })
+      await settleAsync(8)
+      collectNodes(state.getTree()).find((n) => n.props?.['data-io-confirm-yes'] === 'true').props.onClick()
+      await settleAsync(4)
+      assert.equal(face.hooks.settings.getSnapshot().toast, false)
+      assert.equal(face.hooks.settings.getSnapshot().soundVolume, 33)
+      assert.equal(JSON.parse(storage.get('dsh-ding.settings.v1')).soundVolume, 33)
+      assert.ok(JSON.stringify(state.getTree()).includes('已导入设置'))
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+    restoreLocation()
+  }
+})
+
+test('an import file over 4 MiB is rejected in place without reading', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const mod = loadBundle()
+  const h = makeCtx()
+  mod.apply(h.ctx)
+  let readCalled = 0
+  const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+  try {
+    const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+    input.props.onChange({ target: { files: [{ name: 'big.json', size: 4 * 1024 * 1024 + 1, text: () => { readCalled += 1; return Promise.resolve('{}') } }] } })
+    await settleAsync(4)
+    assert.equal(readCalled, 0)
+    assert.ok(JSON.stringify(state.getTree()).includes('文件过大'))
+  } finally {
+    state.restore()
+  }
+})
+
+test('a 503 import answer falls back to the localStorage import path', async () => {
+  storage.delete('dsh-ding.settings.v1')
+  storage.delete('dsh-ding-settings-migrated')
+  const previousFetch = globalThis.fetch
+  let importCalls = 0
+  globalThis.fetch = (input, init) => {
+    if (input === '/dsh-ding/settings/import') { importCalls += 1; return settingsHttp(503, { ok: false, error: 'unavailable' }) }
+    if (input === '/dsh-ding/settings') return settingsHttp(200, { ok: true, settings: { ...SETTINGS_DEFAULTS }, revision: 0 })
+    return settingsHttp(200, { ok: true })
+  }
+  try {
+    const mod = loadBundle()
+    const h = makeCtx()
+    mod.apply(h.ctx)
+    const face = h.entry('settings.section').options.inject()
+    await settleAsync(4)
+    const next = JSON.parse(JSON.stringify(SETTINGS_DEFAULTS))
+    next.sound = false
+    const state = withIOPanelState(mod, { c: mod.__internals.copy() })
+    try {
+      const input = collectNodes(state.getTree()).find((n) => n.type === 'input' && n.props.type === 'file')
+      input.props.onChange({ target: { files: [{ name: 'good.json', size: 100, text: () => Promise.resolve(JSON.stringify(settingsIoEnvelope({ settings: next }))) }] } })
+      await settleAsync(8)
+      collectNodes(state.getTree()).find((n) => n.props?.['data-io-confirm-yes'] === 'true').props.onClick()
+      await settleAsync(10)
+      assert.equal(importCalls, 1)
+      assert.equal(face.hooks.settingsStatus.getSnapshot().hostAvailable, false)
+      assert.equal(face.hooks.settings.getSnapshot().sound, false)
+      assert.ok(JSON.stringify(state.getTree()).includes('已导入设置'))
+    } finally {
+      state.restore()
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})

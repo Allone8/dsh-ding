@@ -98,7 +98,7 @@ test('the host half exports a Cordis function plugin', () => {
 
 test('apply() mounts the focus, sound, debug, notification and dismissal routes without replacing anything', () => {
   const routes = mountHost()
-  assert.equal(routes.length, 7)
+  assert.equal(routes.length, 9)
   const focus = routes.find((r) => r.path === '/dsh-ding/focus')
   const sound = routes.find((r) => r.path === '/dsh-ding/sound')
   const customSound = routes.find((r) => r.path === '/dsh-ding/sound/custom')
@@ -106,6 +106,8 @@ test('apply() mounts the focus, sound, debug, notification and dismissal routes 
   const notify = routes.find((r) => r.path === '/dsh-ding/notify')
   const dismiss = routes.find((r) => r.path === '/dsh-ding/dismiss')
   const settings = routes.find((r) => r.path === '/dsh-ding/settings')
+  const settingsExport = routes.find((r) => r.path === '/dsh-ding/settings/export')
+  const settingsImport = routes.find((r) => r.path === '/dsh-ding/settings/import')
   assert.ok(focus, 'focus route must be mounted')
   assert.ok(sound, 'sound route must be mounted')
   assert.ok(customSound, 'custom sound route must be mounted')
@@ -113,7 +115,9 @@ test('apply() mounts the focus, sound, debug, notification and dismissal routes 
   assert.ok(notify, 'native notification route must be mounted')
   assert.ok(dismiss, 'native notification dismissal route must be mounted')
   assert.ok(settings, 'settings route must be mounted')
-  for (const route of [focus, sound, customSound, debug, notify, dismiss, settings]) {
+  assert.ok(settingsExport, 'settings export route must be mounted')
+  assert.ok(settingsImport, 'settings import route must be mounted')
+  for (const route of [focus, sound, customSound, debug, notify, dismiss, settings, settingsExport, settingsImport]) {
     assert.equal(route.kind, 'exact', 'an exact route can never shadow a prefix owner')
     assert.equal(typeof route.handler, 'function')
   }
@@ -1476,4 +1480,338 @@ test('the sound route passes volume and customSound from the settings domain to 
   assert.equal(res2.status, 200)
   assert.equal(played[1].deps.volume, 7)
   assert.equal(played[1].deps.customSound, null)
+})
+
+/* ── #21 settings import / export ─────────────────────────────────────── */
+
+function settingsExportRouteFor(domain, options = {}) {
+  return {
+    path: '/dsh-ding/settings/export',
+    handler: (request, response) =>
+      host.__internals.handleSettingsExport(() => null, request, response, { domain, ...options }),
+  }
+}
+
+function settingsImportRouteFor(domain, options = {}) {
+  return {
+    path: '/dsh-ding/settings/import',
+    handler: (request, response) =>
+      host.__internals.handleSettingsImport(() => null, request, response, { domain, ...options }),
+  }
+}
+
+function exportEnvelope(settings, extra = {}) {
+  return {
+    format: 'dsh-ding-settings',
+    formatVersion: 1,
+    exportedAt: '2026-12-18T03:00:00.000Z',
+    settings,
+    customSoundFile: null,
+    ...extra,
+  }
+}
+
+test('GET /dsh-ding/settings/export returns the complete v1 envelope from the current snapshot', async () => {
+  const settings = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+  settings.toast = false
+  settings.soundVolume = 37
+  settings.templates.done = { title: '完成 {sessionTitle}', body: '' }
+  const domain = makeSettingsDomain({ settings, revision: 5 })
+  const res = await callRoute(settingsExportRouteFor(domain), 'GET')
+  assert.equal(res.status, 200)
+  assert.match(String(res.headers['content-type']), /application\/json; charset=utf-8/)
+  const body = JSON.parse(res.body)
+  assert.deepEqual(Object.keys(body), ['format', 'formatVersion', 'exportedAt', 'settings', 'customSoundFile'])
+  assert.equal(body.format, 'dsh-ding-settings')
+  assert.equal(body.formatVersion, 1)
+  assert.match(body.exportedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, 'exportedAt is an ISO 8601 UTC timestamp')
+  assert.deepEqual(body.settings, settings)
+  assert.equal(body.customSoundFile, null)
+  assert.equal('revision' in body, false, 'revision never enters the export file')
+  assert.equal(domain.writes, 0, 'export only reads')
+})
+
+test('the export envelope embeds the custom sound file as base64 with its original display name', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-export-test-'))
+  try {
+    const wav = buildTestWav({ seconds: 0.1 })
+    const file = 'dsh-ding-sound-0123456789abcdef.wav'
+    fs.writeFileSync(path.join(tmp, file), wav)
+    const settings = { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: '我的铃声.wav', file } }
+    const domain = makeSettingsDomain({ settings, revision: 1 })
+    const res = await callRoute(settingsExportRouteFor(domain, { soundDir: () => tmp }), 'GET')
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    assert.deepEqual(body.customSoundFile, { name: '我的铃声.wav', dataBase64: wav.toString('base64') })
+    assert.deepEqual(Buffer.from(body.customSoundFile.dataBase64, 'base64'), wav)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('the export route fails when the custom sound copy is missing', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-export-test-'))
+  try {
+    const settings = { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'x.wav', file: 'missing.wav' } }
+    const domain = makeSettingsDomain({ settings, revision: 1 })
+    const res = await callRoute(settingsExportRouteFor(domain, { soundDir: () => tmp }), 'GET')
+    assert.equal(res.status, 500)
+    const body = JSON.parse(res.body)
+    assert.equal(body.ok, false)
+    assert.equal(body.error, 'failed')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('the export route answers only GET, reports 503 without a domain and honours the connection fence', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const method = await callRoute(settingsExportRouteFor(domain), 'POST', '{}')
+  assert.equal(method.status, 405)
+  assert.match(String(method.headers.allow), /GET/)
+  const unavailable = await callRoute(settingsExportRouteFor(null), 'GET')
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(JSON.parse(unavailable.body), { ok: false, error: 'unavailable' })
+  const fence = await callRoute({
+    path: '/dsh-ding/settings/export',
+    handler: (request, response) => host.__internals.handleSettingsExport(() => ({ requestRejection: () => 401 }), request, response, { domain }),
+  }, 'GET')
+  assert.equal(fence.status, 401)
+})
+
+test('POST /dsh-ding/settings/import replaces the whole document and bumps the revision', async () => {
+  const current = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+  current.toast = false
+  current.durationMs = 15000
+  const domain = makeSettingsDomain({ settings: current, revision: 4 })
+  const incoming = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+  incoming.sound = false
+  const res = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope(incoming), baseRevision: 4 }))
+  assert.equal(res.status, 200)
+  const body = JSON.parse(res.body)
+  assert.equal(body.ok, true)
+  assert.equal(body.revision, 5)
+  assert.deepEqual(body.settings, incoming)
+  assert.deepEqual(domain.document, { settings: incoming, revision: 5 })
+  assert.equal(body.settings.toast, true, 'the old current value is gone: a missing key takes its default')
+  assert.equal(body.settings.durationMs, 8000, 'whole replace does not keep the old value')
+})
+
+test('importing the same file twice gives the same settings', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const incoming = { ...host.__internals.DEFAULT_SETTINGS, soundVolume: 42 }
+  const doc = exportEnvelope(incoming)
+  const first = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: doc, baseRevision: 0 }))
+  assert.equal(first.status, 200)
+  const second = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: doc, baseRevision: 1 }))
+  assert.equal(second.status, 200)
+  assert.deepEqual(JSON.parse(first.body).settings, JSON.parse(second.body).settings)
+})
+
+test('import rejects a wrong format, a missing formatVersion and a newer version with their own messages', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const base = exportEnvelope(host.__internals.DEFAULT_SETTINGS)
+  const wrongFormat = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: { ...base, format: 'other' }, baseRevision: 0 }))
+  assert.equal(wrongFormat.status, 400)
+  assert.equal(JSON.parse(wrongFormat.body).reason, '不是 dsh-ding 的设置文件')
+  const missingVersion = base
+  delete missingVersion.formatVersion
+  const missing = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: missingVersion, baseRevision: 0 }))
+  assert.equal(missing.status, 400)
+  assert.match(JSON.parse(missing.body).reason, /formatVersion/)
+  const newer = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: { ...base, formatVersion: 2 }, baseRevision: 0 }))
+  assert.equal(newer.status, 400)
+  assert.equal(JSON.parse(newer.body).reason, '文件来自更新版本的 dsh-ding，请升级后再导入')
+  assert.equal(domain.writes, 0)
+})
+
+test('import rejects unknown fields and names the first offending path', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const top = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: { ...exportEnvelope(host.__internals.DEFAULT_SETTINGS), extra: 1 }, baseRevision: 0 }))
+  assert.equal(top.status, 400)
+  assert.match(JSON.parse(top.body).reason, /document\.extra/)
+  const nested = JSON.parse(JSON.stringify(exportEnvelope(host.__internals.DEFAULT_SETTINGS)))
+  nested.settings.bogus = true
+  const inside = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: nested, baseRevision: 0 }))
+  assert.equal(inside.status, 400)
+  assert.match(JSON.parse(inside.body).reason, /settings\.bogus/)
+  const templateField = JSON.parse(JSON.stringify(exportEnvelope(host.__internals.DEFAULT_SETTINGS)))
+  templateField.settings.templates.done.extra = 'x'
+  const template = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: templateField, baseRevision: 0 }))
+  assert.equal(template.status, 400)
+  assert.match(JSON.parse(template.body).reason, /templates\.done\.extra/)
+  assert.equal(domain.writes, 0)
+})
+
+test('import rejects invalid value types and ranges with the field path, changing nothing', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  for (const [mutate, pathNeedle] of [
+    [(s) => { s.soundVolume = 101 }, 'settings.soundVolume'],
+    [(s) => { s.durationMs = '8000' }, 'settings.durationMs'],
+    [(s) => { s.longtaskThresholdMs = 59999 }, 'settings.longtaskThresholdMs'],
+    [(s) => { s.templates.done.title = '字'.repeat(81) }, 'templates.done.title'],
+    [(s) => { s.templates.done.title = '{bogus}' }, 'templates.done.title'],
+    [(s) => { s.customSound = 'x.wav' }, 'customSound'],
+  ]) {
+    const settings = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+    mutate(settings)
+    const res = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope(settings), baseRevision: 0 }))
+    assert.equal(res.status, 400)
+    assert.match(JSON.parse(res.body).reason, new RegExp(pathNeedle.replace(/\./g, '\\.')))
+  }
+  assert.equal(domain.writes, 0)
+  assert.equal(domain.document.revision, 0)
+})
+
+test('import fills missing known settings keys with defaults instead of keeping the current values', async () => {
+  const current = { ...host.__internals.DEFAULT_SETTINGS, toast: false, soundVolume: 42 }
+  const domain = makeSettingsDomain({ settings: current, revision: 2 })
+  const res = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope({ sound: false }), baseRevision: 2 }))
+  assert.equal(res.status, 200)
+  const body = JSON.parse(res.body)
+  assert.equal(body.settings.sound, false)
+  assert.equal(body.settings.toast, true)
+  assert.equal(body.settings.soundVolume, 100)
+  assert.deepEqual(body.settings, { ...host.__internals.DEFAULT_SETTINGS, sound: false })
+})
+
+test('import rejects a non-null customSound without a usable customSoundFile', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const settings = { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'x.wav', file: 'x.wav' } }
+  const missing = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope(settings), baseRevision: 0 }))
+  assert.equal(missing.status, 400)
+  assert.match(JSON.parse(missing.body).reason, /customSoundFile/)
+  const bad = await callRoute(
+    settingsImportRouteFor(domain),
+    'POST',
+    JSON.stringify({ document: exportEnvelope(settings, { customSoundFile: { name: 'x.wav', dataBase64: '!!!not-base64!!!' } }), baseRevision: 0 }),
+  )
+  assert.equal(bad.status, 400)
+  assert.match(JSON.parse(bad.body).reason, /customSoundFile\.dataBase64/)
+  const badWav = await callRoute(
+    settingsImportRouteFor(domain),
+    'POST',
+    JSON.stringify({ document: exportEnvelope(settings, { customSoundFile: { name: 'x.wav', dataBase64: Buffer.from('nope').toString('base64') } }), baseRevision: 0 }),
+  )
+  assert.equal(badWav.status, 400)
+  assert.equal(domain.writes, 0)
+})
+
+test('import writes a content-hash custom sound copy, restores customSound and deletes the old copy', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-import-test-'))
+  try {
+    const oldFile = path.join(tmp, 'old.wav')
+    fs.writeFileSync(oldFile, Buffer.from('old'))
+    const oldSettings = { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'old.wav', file: 'old.wav' } }
+    const domain = makeSettingsDomain({ settings: oldSettings, revision: 1 })
+    const wav = buildTestWav({ seconds: 0.1 })
+    const settings = { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: '新铃声.wav', file: 'whatever.wav' } }
+    const doc = exportEnvelope(settings, { customSoundFile: { name: '新铃声.wav', dataBase64: wav.toString('base64') } })
+    const res = await callRoute(settingsImportRouteFor(domain, { soundDir: () => tmp }), 'POST', JSON.stringify({ document: doc, baseRevision: 1 }))
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    const { createHash } = await import('node:crypto')
+    const expectedFile = 'dsh-ding-sound-' + createHash('sha256').update(wav).digest('hex') + '.wav'
+    assert.deepEqual(body.settings.customSound, { name: '新铃声.wav', file: expectedFile })
+    assert.deepEqual(fs.readFileSync(path.join(tmp, expectedFile)), wav)
+    assert.equal(fs.existsSync(oldFile), false, 'the previous custom sound copy is cleaned up')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('import answers 409 with the current document when baseRevision is stale and writes nothing', async () => {
+  const current = { settings: { ...host.__internals.DEFAULT_SETTINGS, toast: false }, revision: 3 }
+  const domain = makeSettingsDomain(current)
+  const res = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope(host.__internals.DEFAULT_SETTINGS), baseRevision: 2 }))
+  assert.equal(res.status, 409)
+  assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'stale', settings: current.settings, revision: 3 })
+  assert.equal(domain.writes, 0)
+})
+
+test('import returns 413 for a body over 4 MiB', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const huge = JSON.stringify({ document: exportEnvelope(host.__internals.DEFAULT_SETTINGS), baseRevision: 0, padding: 'x'.repeat(4 * 1024 * 1024) })
+  const res = await callRoute(settingsImportRouteFor(domain), 'POST', huge)
+  assert.equal(res.status, 413)
+  assert.equal(JSON.parse(res.body).error, 'invalid')
+  assert.equal(domain.writes, 0)
+})
+
+test('import rejects malformed JSON and a missing or bad baseRevision with 400 invalid', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const malformed = await callRoute(settingsImportRouteFor(domain), 'POST', '{not json')
+  assert.equal(malformed.status, 400)
+  assert.equal(JSON.parse(malformed.body).error, 'invalid')
+  const missing = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope(host.__internals.DEFAULT_SETTINGS) }))
+  assert.equal(missing.status, 400)
+  const bad = await callRoute(settingsImportRouteFor(domain), 'POST', JSON.stringify({ document: exportEnvelope(host.__internals.DEFAULT_SETTINGS), baseRevision: -1 }))
+  assert.equal(bad.status, 400)
+  assert.equal(domain.writes, 0)
+})
+
+test('the import route answers only POST, reports 503 without a domain and honours the connection fence', async () => {
+  const domain = makeSettingsDomain(defaultSettingsDocument())
+  const method = await callRoute(settingsImportRouteFor(domain), 'GET')
+  assert.equal(method.status, 405)
+  assert.match(String(method.headers.allow), /POST/)
+  const unavailable = await callRoute(settingsImportRouteFor(null), 'POST', JSON.stringify({ document: exportEnvelope(host.__internals.DEFAULT_SETTINGS), baseRevision: 0 }))
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(JSON.parse(unavailable.body), { ok: false, error: 'unavailable' })
+  const fence = await callRoute({
+    path: '/dsh-ding/settings/import',
+    handler: (request, response) => host.__internals.handleSettingsImport(() => ({ requestRejection: () => 401 }), request, response, { domain }),
+  }, 'POST', JSON.stringify({ document: exportEnvelope(host.__internals.DEFAULT_SETTINGS), baseRevision: 0 }))
+  assert.equal(fence.status, 401)
+  assert.equal(domain.writes, 0)
+})
+
+test('an export envelope round-trips through import to exactly the same settings', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-roundtrip-test-'))
+  try {
+    const settings = JSON.parse(JSON.stringify(host.__internals.DEFAULT_SETTINGS))
+    settings.toast = false
+    settings.templates.done.title = '完成 {sessionTitle}'
+    settings.soundVolume = 66
+    const source = makeSettingsDomain({ settings, revision: 7 })
+    const exported = JSON.parse((await callRoute(settingsExportRouteFor(source), 'GET')).body)
+    const target = makeSettingsDomain(defaultSettingsDocument())
+    const imported = await callRoute(settingsImportRouteFor(target, { soundDir: () => tmp }), 'POST', JSON.stringify({ document: exported, baseRevision: 0 }))
+    assert.equal(imported.status, 200)
+    assert.deepEqual(JSON.parse(imported.body).settings, settings)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('import rolls back the new sound copy when global.set fails', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ding-import-test-'))
+  try {
+    const domain = makeSettingsDomain(defaultSettingsDocument())
+    domain.global.set = async () => { throw new Error('disk full') }
+    const wav = buildTestWav({ seconds: 0.1 })
+    const settings = { ...host.__internals.DEFAULT_SETTINGS, customSound: { name: 'x.wav', file: 'x.wav' } }
+    const res = await callRoute(
+      settingsImportRouteFor(domain, { soundDir: () => tmp }),
+      'POST',
+      JSON.stringify({ document: exportEnvelope(settings, { customSoundFile: { name: 'x.wav', dataBase64: wav.toString('base64') } }), baseRevision: 0 }),
+    )
+    assert.equal(res.status, 503)
+    assert.equal(domain.document.revision, 0)
+    assert.deepEqual(fs.readdirSync(tmp), [])
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('the settings export format constants and import validators are exported for the routes', () => {
+  assert.equal(host.SETTINGS_EXPORT_PATH, '/dsh-ding/settings/export')
+  assert.equal(host.SETTINGS_IMPORT_PATH, '/dsh-ding/settings/import')
+  assert.equal(host.__internals.SETTINGS_EXPORT_FORMAT, 'dsh-ding-settings')
+  assert.equal(host.__internals.SETTINGS_EXPORT_FORMAT_VERSION, 1)
+  assert.equal(host.__internals.MAX_SETTINGS_IMPORT_BODY_BYTES, 4 * 1024 * 1024)
+  assert.equal(typeof host.__internals.validateSettingsImportDocument, 'function')
+  assert.equal(typeof host.__internals.buildSettingsExportDocument, 'function')
+  assert.equal(typeof host.__internals.handleSettingsExport, 'function')
+  assert.equal(typeof host.__internals.handleSettingsImport, 'function')
 })

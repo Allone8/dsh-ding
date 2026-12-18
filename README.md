@@ -49,7 +49,7 @@ DSH（DeepSeek Harness）跨平台任务提醒插件：每当一个会话的**�
 - **事件开关**：审批提醒 / 计划评审 / 提问 / 长任务运行中 四个事件级总闸，默认全开；关掉 = 该事件不弹窗、不响铃、不发系统通知。长任务运行中行内有「阈值 [10] 分钟（1–120）」的分钟整数输入（默认 10、步长 1，存 longtaskThresholdMs，60000–7200000 毫秒）。toast / native / sound 三个通道开关仍照旧总管所有事件（在「通道与通用」）。任务结束没有独立开关。
 - **通知模板**：五类事件 tab —— 任务结束 / 审批提醒 / 计划评审 / 提问 / 长任务运行中；每类 标题模板（0 / 80）+ 正文模板（0 / 200）；7 个变量白名单（`{sessionTitle}` `{event}` `{time}` `{projectName}` `{toolName}` `{duration}` `{sessionId}`，toolName 仅审批、duration 仅长任务）；未知变量提示与「恢复默认文案」。
 - **铃声与音量**：音量 0–100 整数滑块 + 数值 + 「试听」；「选择 WAV 文件…」系统文件选择器（无路径输入框）、当前文件名或「未选择」、「恢复默认」；约束 `.wav · 16-bit PCM · 44.1/48 kHz · 单/双声道 · ≤ 1 MB · ≤ 10 秒`；平台说明「Windows / macOS 桌面端完整；Linux 与远程浏览器仅页面内 WebAudio。试听走真提醒同一条播放链路（只放声，不弹通知）」。自定义铃声全局一份（存 `customSound: {name,file}`），换文件或恢复默认会删旧副本；`soundVolume` 默认 100。
-- **导入 / 导出** 随对应能力在后续实施切片补齐。
+- **导入 / 导出**：设置页最底端独立区块「导入 / 导出设置」（上方分隔线，一行说明 + 并排的「导出设置」「导入设置…」按钮）与左栏「导入 / 导出」屏。导出单个 UTF-8 JSON 文件 `dsh-ding-settings-YYYYMMDD-HHmm.json`（本地时间文件名、2 空格缩进），固定封套 `{"format":"dsh-ding-settings","formatVersion":1,"exportedAt":"<ISO 8601 UTC>","settings":{...},"customSoundFile":null}`——`settings` 是 `dsh_ding_settings` 当前 global 的整份快照（全键、不筛非默认、不带 revision），有自定义铃声时 `customSoundFile.dataBase64` 内嵌原显示名；下载是纯客户端 Blob URL + `<a download>`。导入 `<input type=file accept=".json,application/json">` → JSON.parse → 严格整份校验 → 确认框（N 项中 M 项不同）→ 确认才 `POST /dsh-ding/settings/import`（`{document, baseRevision}` 乐观并发）：整份覆盖、缺已知键补默认、不合并；未知字段 / 类型 / 范围不合法整份拒绝并指出第一处字段路径与原因；只认 `format === "dsh-ding-settings"` 且 `formatVersion === 1`，>1 提示「文件来自更新版本的 dsh-ding，请升级后再导入」。失败就地 `role="alert"` 逐因文案，成功显示「已导入设置」并刷新预览；localStorage 降级态同样可导出 / 导入。宿主另有 `GET /dsh-ding/settings/export` 与 `POST /dsh-ding/settings/import`（4 MiB 上限，超了 413）。
 
 设置以宿主 JSON 文档 `dsh_ding_settings`（`$DSH_HOME/storages/dsh_ding_settings.json`）为唯一真源，读写走 `GET/POST /dsh-ding/settings`，用 `revision` 做乐观并发（409 时刷新）。首次升级会把本浏览器 localStorage 的旧 6 键设置自动静默迁入（宿主已有值则宿主赢，迁完 localStorage 作为写穿镜像缓存保留）。宿主不可用时自动回退 localStorage，并在设置页提示「当前为本机浏览器存储，宿主不可用。恢复后以宿主为准。」，窗口重新聚焦时重试。
 
@@ -108,7 +108,7 @@ window["dsh-ding"].preview("ask")  // 预览等待回答弹窗
 
 ## 结构
 
-- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音，带 `-v` 音量）、`/dsh-ding/sound/custom`（自定义 WAV 上传校验与 hash 副本）、`/dsh-ding/notify`（Windows WinRT 提醒通知）、`/dsh-ding/dismiss`（按 tag 摘掉系统卡片）与 `/dsh-ding/settings`（宿主 JSON 设置文档，带 revision 乐观并发）路由
+- `lib/index.js` — host 半：挂载 `/dsh-ding/focus`（Windows 提窗）、`/dsh-ding/sound`（Windows `PlaySoundW` / macOS `afplay` 原生提示音，带 `-v` 音量）、`/dsh-ding/sound/custom`（自定义 WAV 上传校验与 hash 副本）、`/dsh-ding/notify`（Windows WinRT 提醒通知）、`/dsh-ding/dismiss`（按 tag 摘掉系统卡片）、`/dsh-ding/settings`（宿主 JSON 设置文档，带 revision 乐观并发）、`/dsh-ding/settings/export`（完整导出封套）与 `/dsh-ding/settings/import`（整份覆盖导入，4 MiB 上限）路由
 - `lib/client.js` — client 半：`shell.overlay` 的 toast 栈、`settings.section` 的设置页、系统通知与 WebAudio 兜底
 - `cordis.patch.yml` — carrier bundle 的 loader 行
 - `test/client.test.mjs` — 客户端无头单测（假 DOM + 假 React + 假 Cordis context）
@@ -124,7 +124,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`（共 200 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、审批提醒与事件开关、长任务运行中提醒与阈值、通知模板（五类事件、7 变量白名单与保存校验）、自定义铃声与音量（WAV 校验、hash 副本、音量缩放、试听与 WebAudio 降级）、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
+也可直接用 Node.js >= 22 运行 `npm test`（共 238 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、审批提醒与事件开关、长任务运行中提醒与阈值、通知模板（五类事件、7 变量白名单与保存校验）、自定义铃声与音量（WAV 校验、hash 副本、音量缩放、试听与 WebAudio 降级）、设置导入导出（JSON 封套、严格校验、确认框、Blob 下载、localStorage 降级）、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
 
 ## 设计要点
 

@@ -35,7 +35,7 @@ dsh-ding/
 
 ### 方式 A：拷文件夹（推荐，最简单）
 
-1. 把 `dsh-ding-0.1.0.zip` 拷到目标机器，解压到任意位置，例如（解压后的文件夹请命名为 `dsh-ding`）：
+1. 把 `dsh-ding-0.2.0.zip` 拷到目标机器，解压到任意位置，例如（解压后的文件夹请命名为 `dsh-ding`）：
 
    ```
    C:\Users\<用户名>\.dsh\plugins\dsh-ding\
@@ -182,7 +182,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 238` / `fail 0`。
+也可直接用 Node.js >= 22 运行 `npm test`。预期：`pass 242` / `fail 0`。
 
 ---
 

@@ -124,7 +124,7 @@ $env:ELECTRON_RUN_AS_NODE = "1"
 & "<DSH>\DeepSeek Harness.exe" --expose-internals --test test/client.test.mjs test/host.test.mjs
 ```
 
-也可直接用 Node.js >= 22 运行 `npm test`（共 238 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、审批提醒与事件开关、长任务运行中提醒与阈值、通知模板（五类事件、7 变量白名单与保存校验）、自定义铃声与音量（WAV 校验、hash 副本、音量缩放、试听与 WebAudio 降级）、设置导入导出（JSON 封套、严格校验、确认框、Blob 下载、localStorage 降级）、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
+也可直接用 Node.js >= 22 运行 `npm test`（共 242 项测试，覆盖客户端弹窗/宿主通知按钮与点击、停留时长与按 tag 摘卡、提示音路由与兜底逻辑、日志保留设置、审批提醒与事件开关、长任务运行中提醒与阈值、通知模板（五类事件、7 变量白名单与保存校验）、自定义铃声与音量（WAV 校验、hash 副本、音量缩放、试听与 WebAudio 降级）、设置导入导出（JSON 封套、严格校验、确认框、Blob 下载、localStorage 降级）、设置持久化与旧 localStorage 迁移，以及宿主通知/提窗/提示音/设置路由、WAV 合成、Win32 绑定、系统托盘唤醒与跨平台路径）。
 
 ## 设计要点
 

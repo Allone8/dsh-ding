@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE · 任务提醒设置页扩展（#12）</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--paper:#f7f5ee;--card:#fffefb;--ink:#23201a;--muted:#716b5f;--line:#c9c2af;--line2:#8d8675;--tint:#efece1;--accent:#1c5f77;--accent-soft:#e2f0f4;--new:#0b6b45;--new-soft:#def0e4;--warn:#8a4c10;--warn-soft:#f8ecd4}
+*{box-sizing:border-box}
+body{margin:0;background:#e6e2d5;color:var(--ink);font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif;font-size:14px;line-height:1.55;padding-bottom:120px}
+.proto-top{position:sticky;top:0;z-index:60;display:flex;justify-content:space-between;gap:12px;padding:7px 20px;background:#20261f;color:#eef2e6;font-size:12px;letter-spacing:.3px}
+.proto-top b{font-family:"Cascadia Mono",Consolas,monospace}
+.proto-page{max-width:1040px;margin:22px auto 0;padding:0 20px}
+.variant{display:none;background:var(--paper);border:1px solid var(--line2);box-shadow:0 4px 18px rgba(40,35,20,.12);padding:30px 38px 44px}
+.variant.is-current{display:block}
+.variant-kicker{display:inline-block;font:600 12px/1.4 "Cascadia Mono",Consolas,monospace;letter-spacing:.4px;color:var(--accent);border:1px solid var(--accent);padding:2px 8px;border-radius:3px;background:var(--accent-soft)}
+h1{font-size:24px;line-height:1.25;margin:8px 0 4px}
+h2{font-size:15px;margin:0}
+h3{font-size:14px;margin:0 0 4px}
+.intro{margin:0 0 12px;color:var(--muted);font-size:13px;max-width:780px}
+.variant-note{border:1px dashed var(--line2);background:#fffdf1;padding:9px 12px;margin:10px 0 22px;font-size:12.5px;color:#4b4435}
+.section{margin:24px 0 0;padding-top:16px;border-top:1px solid var(--line)}
+.section-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.section-head h2{font-size:15px}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);white-space:nowrap}
+.tag-new{background:var(--new-soft);border-color:var(--new);color:var(--new)}
+.tag-old{background:var(--tint)}
+.tag-pending{background:var(--warn-soft);border-color:var(--warn);color:var(--warn)}
+.sub{font-size:12px;color:var(--muted)}
+.rule{border:0;border-top:1px solid var(--line);margin:12px 0}
+.row{display:flex;align-items:center;gap:12px;padding:6px 0;border-bottom:1px dotted var(--line)}
+.row:last-child{border-bottom:0}
+.row .rt{flex:1;min-width:0}
+.row .rl{font-size:13.5px;font-weight:600;display:block}
+.row .rh{font-size:12px;color:var(--muted);display:block}
+.ctl{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sw{position:relative;display:inline-block;width:34px;height:19px;border:0;border-radius:99px;background:#b9b3a3;padding:0;cursor:pointer;vertical-align:middle;flex:none}
+.sw .knob{display:block;width:15px;height:15px;border-radius:99px;background:#fff;margin:2px;transition:transform .12s ease}
+.sw[aria-checked="true"]{background:#27705e}
+.sw[aria-checked="true"] .knob{transform:translateX(15px)}
+button,input,select,textarea{font:inherit;color:inherit}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:29px;padding:2px 10px;border:1px solid var(--line2);background:var(--card);border-radius:4px;cursor:pointer;font-size:12.5px;white-space:nowrap}
+.btn:hover{background:var(--tint)}
+input[type=text],input[type=number],select,textarea{border:1px solid var(--line2);background:var(--card);border-radius:3px;padding:4px 7px;font-size:12.5px}
+textarea{resize:vertical;min-height:44px}
+input[type=range]{accent-color:var(--accent)}
+.wirebox{border:1px solid var(--line);background:var(--card);padding:10px 14px;border-radius:4px}
+.muted{color:var(--muted)}
+.chip{display:inline-block;font:11.5px "Cascadia Mono",Consolas,monospace;background:var(--tint);border:1px solid var(--line);border-radius:3px;padding:1px 5px;margin:1px 2px 1px 0}
+.kv{display:flex;justify-content:space-between;gap:16px;font-size:12.5px;padding:4px 0}
+.statebar{margin-top:26px;padding-top:8px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted);display:flex;justify-content:space-between;gap:12px}
+/* switches switcher */
+.proto-switcher{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:100;display:flex;align-items:center;gap:10px;background:#1c1c1c;color:#fff;border-radius:999px;padding:6px 10px;box-shadow:0 3px 14px rgba(0,0,0,.32);font-size:13px}
+.proto-switcher button{border:0;border-radius:999px;width:30px;height:30px;background:#3a3a3a;color:#fff;font-size:16px;cursor:pointer}
+.proto-switcher button:hover{background:#555}
+#proto-label{min-width:170px;text-align:center;font-weight:600}
+/* variant A */
+.a-event{border:1px solid var(--line2);background:var(--card);border-radius:4px;margin:7px 0}
+.a-event summary{display:flex;align-items:center;gap:10px;padding:7px 10px;cursor:pointer;list-style:none}
+.a-event summary::-webkit-details-marker{display:none}
+.a-event summary .num{font:11px "Cascadia Mono",Consolas,monospace;color:var(--muted);width:20px}
+.a-event summary .en{font-weight:650;min-width:120px}
+.a-event summary .ed{flex:1;font-size:12px;color:var(--muted)}
+.a-event summary .chev{font-size:11px;color:var(--muted)}
+.a-event[open] summary{border-bottom:1px solid var(--line);background:var(--tint)}
+.a-event .abody{padding:8px 12px 10px 40px}
+.field{display:flex;align-items:flex-start;gap:8px;padding:4px 0}
+.field label{width:80px;font-size:12.5px;padding-top:4px;flex:none}
+.field .fin{flex:1}
+.field input,.field textarea{width:100%}
+.field .cnt{font:11px "Cascadia Mono",Consolas,monospace;color:var(--muted);flex:none;padding-top:3px}
+.a-inline{display:inline-flex;align-items:center;gap:6px;margin-left:8px}
+/* variant B */
+.b-layout{display:grid;grid-template-columns:210px minmax(0,1fr);border:1px solid var(--line2);background:var(--card);min-height:560px}
+.b-nav{border-right:1px solid var(--line2);background:var(--tint);padding:12px 10px;display:flex;flex-direction:column;gap:2px}
+.b-nav h2{font-size:12px;color:var(--muted);letter-spacing:.3px;margin:4px 6px 6px}
+.b-nav button{display:block;width:100%;text-align:left;border:0;background:transparent;padding:7px 8px;border-radius:4px;cursor:pointer;font-size:13px}
+.b-nav button:hover{background:#e0dccb}
+.b-nav button.is-active{background:var(--accent);color:#fff}
+.b-nav .b-search{margin:0 0 10px;width:100%}
+.b-nav .b-foot{margin-top:auto;font-size:11px;color:var(--muted);padding:8px 6px;border-top:1px solid var(--line)}
+.b-main{padding:18px 22px}
+.b-panel{display:none}
+.b-panel.is-active{display:block}
+.b-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0}
+.b-stat{border:1px solid var(--line);background:var(--tint);padding:10px}
+.b-stat b{display:block;font-size:20px;line-height:1.2}
+.b-stat span{font-size:11.5px;color:var(--muted)}
+.b-links{list-style:none;padding:0;margin:8px 0;display:grid;grid-template-columns:1fr 1fr;gap:4px 18px}
+.b-links button{border:0;background:transparent;color:var(--accent);text-decoration:underline;cursor:pointer;padding:0;font-size:13px}
+.b-card{border:1px solid var(--line);padding:10px 12px;border-radius:4px;margin:8px 0;background:var(--card)}
+.b-tabrow{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--line2);padding-bottom:6px;margin-bottom:10px}
+.b-tabrow button{border:1px solid var(--line);background:var(--tint);padding:3px 9px;border-radius:3px;cursor:pointer;font-size:12.5px}
+.b-tabrow button.is-active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.b-tmpl{display:none}
+.b-tmpl.is-active{display:block}
+/* variant C */
+.c-toolbar{display:flex;gap:10px;align-items:center;margin:12px 0 8px}
+.c-toolbar input{flex:1;max-width:280px}
+.c-matrix{width:100%;border-collapse:collapse;margin:4px 0 14px;background:var(--card)}
+.c-matrix th{text-align:left;font-size:11.5px;text-transform:uppercase;letter-spacing:.3px;color:var(--muted);border-bottom:2px solid var(--line2);padding:6px 8px}
+.c-matrix td{border-bottom:1px solid var(--line);padding:8px;vertical-align:middle}
+.c-matrix tr.is-picked{background:var(--accent-soft)}
+.c-matrix .evname{font-weight:650}
+.c-editor{border:2px solid var(--accent);background:#fbfefe;padding:12px 16px;margin:0 0 18px}
+.c-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.c-card{border:1px solid var(--line);background:var(--card);padding:10px 13px}
+.c-card h3{border-bottom:1px solid var(--line);padding-bottom:4px}
+.c-line{display:flex;align-items:center;gap:8px;padding:3px 0;font-size:12.5px}
+.c-line .sp{flex:1}
+.c-full{margin-top:12px}
+</style>
+</head>
+<body data-variant="A">
+<div class="proto-top"><span><b>PROTOTYPE</b> · 任务提醒设置页扩展 · 线框稿（#12）· 仅供讨论，不进 lib/，不会上线</span><span>?variant=A / B / C · 或按 ← →</span></div>
+<main class="proto-page">
+<section class="variant is-current" id="variant-A" data-variant="A">
+  <span class="variant-kicker">变体 A · 事件优先手风琴</span>
+  <h1>任务提醒</h1>
+  <p class="intro">会话任务结束或等待回答时，在界面右下角弹窗提醒。设置按「事件」组织：每一行是一类提醒，展开它就地改这一类的模板。</p>
+  <div class="variant-note"><b>这一版的摆法：</b>单列。最上面是原有的「通道与通用」；中间主打「按事件设置」——五张可展开的卡片，总开关、模板、专属参数都收在对应事件那一行里；下面依次是「铃声与音量」「导入 / 导出」「诊断与日志」。想到哪类提醒，只看哪一行。</div>
+
+  <div class="section">
+    <div class="section-head"><h2>① 通道与通用</h2><span class="tag tag-old">原有 · 原样保留</span></div>
+    <div class="wirebox">
+      <div class="row"><div class="rt"><span class="rl">右下角弹窗</span><span class="rh">任务结束 / 等待回答时，在界面右下角弹出提醒</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+      <div class="row"><div class="rt"><span class="rl">系统通知</span><span class="rh">窗口未聚焦时用系统通知提醒</span></div><span class="muted">权限：已开启</span><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+      <div class="row"><div class="rt"><span class="rl">提示音</span><span class="rh">提醒出现时播放一声轻提示音</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+      <div class="row"><div class="rt"><span class="rl">弹窗停留时间</span><span class="rh">应用内弹窗与系统通知共用</span></div><select aria-label="弹窗停留时间"><option>4 秒</option><option selected>8 秒（默认）</option><option>15 秒</option><option>30 秒</option><option>直到手动关闭</option></select></div>
+      <div class="row"><div class="rt"><span class="rl">系统通知权限</span><span class="rh">权限状态与手动开启</span></div><span class="muted">已开启</span><button class="btn" type="button">开启系统通知</button></div>
+      <div class="row"><div class="rt"><span class="rl">效果预览</span><span class="rh">确认当前环境下的弹窗、系统通知与提示音正常</span></div><span class="ctl"><button class="btn" type="button">试一下弹窗</button><button class="btn" type="button">试一下系统通知</button></span></div>
+      <details><summary class="sub">诊断日志 · 日志保留（原有，收起）</summary>
+        <div class="row"><div class="rt"><span class="rl">诊断日志</span></div><button class="sw" type="button" role="switch" aria-checked="false"><span class="knob"></span></button><button class="btn" type="button">打开日志文件夹</button></div>
+        <div class="row"><div class="rt"><span class="rl">日志保留</span></div><select aria-label="日志保留"><option>3 天</option><option selected>7 天（默认）</option><option>14 天</option><option>30 天</option><option>永久保留</option></select></div>
+      </details>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>② 按事件设置</h2><span class="tag tag-new">新增</span><span class="sub">一行一个事件 · 点整行展开模板（此例展开了「审批提醒」）</span></div>
+
+    <details class="a-event" open><summary><span class="num">01</span><span class="en">审批提醒</span><span class="ed">工具等你批准时 —— 总开关 + 该事件的模板</span><button class="sw" type="button" role="switch" aria-checked="true" onclick="event.preventDefault()"><span class="knob"></span></button><span class="chev">▾</span></summary>
+      <div class="abody">
+        <div class="field"><label for="a-title-approval">标题模板</label><div class="fin"><input id="a-title-approval" type="text" placeholder="留空 = 用默认文案" data-count="80"></div><span class="cnt">0 / 80</span></div>
+        <div class="field"><label for="a-body-approval">正文模板</label><div class="fin"><textarea id="a-body-approval" placeholder="留空 = 用默认文案" data-count="200"></textarea></div><span class="cnt">0 / 200</span></div>
+        <div class="sub">可用变量：<span class="chip">{sessionTitle}</span><span class="chip">{event}</span><span class="chip">{time}</span><span class="chip">{projectName}</span><span class="chip">{toolName}</span><span class="chip">{duration}</span><span class="chip">{sessionId}</span>　（toolName 仅审批；duration 仅长任务）</div>
+        <div class="sub">留空 = 该事件默认文案 · 标题 80 码点 / 正文 200 码点 · 未知变量保存时标红「未知变量 {name}」 · <a href="#">恢复默认文案</a></div>
+      </div>
+    </details>
+
+    <details class="a-event"><summary><span class="num">02</span><span class="en">计划评审</span><span class="ed">计划等你评审时</span><button class="sw" type="button" role="switch" aria-checked="true" onclick="event.preventDefault()"><span class="knob"></span></button><span class="chev">▾</span></summary><div class="abody"><div class="sub">同一套：标题模板 0 / 80 · 正文模板 0 / 200 · 可用变量同左 · 留空 = 默认文案</div></div></details>
+
+    <details class="a-event"><summary><span class="num">03</span><span class="en">提问</span><span class="ed">问题等你回答时</span><button class="sw" type="button" role="switch" aria-checked="true" onclick="event.preventDefault()"><span class="knob"></span></button><span class="chev">▾</span></summary><div class="abody"><div class="sub">同一套：标题模板 0 / 80 · 正文模板 0 / 200 · 可用变量同左 · 留空 = 默认文案</div></div></details>
+
+    <details class="a-event"><summary><span class="num">04</span><span class="en">长任务运行中</span><span class="ed">同一会话连续运行超时提醒一次</span><span class="a-inline">阈值 <input type="number" min="1" max="120" value="10" style="width:52px"> 分钟</span><button class="sw" type="button" role="switch" aria-checked="true" onclick="event.preventDefault()"><span class="knob"></span></button><span class="chev">▾</span></summary><div class="abody"><div class="sub">同一套模板字段 + 阈值 1–120 分钟（默认 10，存 longtaskThresholdMs，改后立即重判）</div></div></details>
+
+    <details class="a-event"><summary><span class="num">05</span><span class="en">任务结束</span><span class="ed">没有独立开关（走上面的通道总闸）</span><span class="chev">▾</span></summary><div class="abody"><div class="sub">只有模板：标题模板 0 / 80 · 正文模板 0 / 200</div></div></details>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>③ 铃声与音量</h2><span class="tag tag-new">新增</span></div>
+    <div class="wirebox">
+      <div class="row"><div class="rt"><span class="rl">音量</span><span class="rh">0–100，默认 100 · 只作用于提示音</span></div><input type="range" min="0" max="100" value="100" aria-label="音量"><b>100</b><button class="btn" type="button">试听</button></div>
+      <div class="row"><div class="rt"><span class="rl">自定义铃声</span><span class="rh">.wav · 16-bit PCM · 44.1/48 kHz · 单/双声道 · ≤ 1 MB · ≤ 10 秒</span></div><button class="btn" type="button">选择 WAV 文件…</button><span class="muted">未选择 · 当前用内置音</span><button class="btn" type="button">恢复默认</button></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head"><h2>④ 导入 / 导出</h2><span class="tag tag-new">新增 · 入口只画位置</span><span class="tag tag-pending">格式与规则待 #10</span></div>
+    <div class="wirebox ctl"><button class="btn" type="button">导出设置</button><button class="btn" type="button">导入设置…</button><span class="sub">导入导出的格式、合并规则与提示文案由 #10《设置导入导出的格式与合并规则》另定。</span></div>
+  </div>
+
+  <div class="statebar"><span>存储：宿主 JSON（dsh_ding_settings）· 修订 7 · 已保存 ✓</span><span>降级态示例：当前为本机浏览器存储，宿主不可用</span></div>
+</section>
+<section class="variant" id="variant-B" data-variant="B">
+  <span class="variant-kicker">变体 B · 分类侧栏</span>
+  <h1>任务提醒</h1>
+  <p class="intro">会话任务结束或等待回答时，在界面右下角弹窗提醒。设置按「改什么」分成七类，左边像目录，右边一次只开一类。</p>
+  <div class="variant-note"><b>这一版的摆法：</b>左右两栏的二级设置页：左栏七个分类（总览 / 事件开关 / 通道与通用 / 铃声与音量 / 通知模板 / 导入导出 / 诊断日志），右栏一次只显示当前分类；顶部有搜索框。适合设置多了以后按「我要改什么」找。</div>
+
+  <div class="b-layout">
+    <nav class="b-nav" aria-label="任务提醒设置分类">
+      <input class="b-search" type="text" placeholder="搜索设置…" aria-label="搜索设置">
+      <h2>任务提醒</h2>
+      <button type="button" data-b-target="overview" class="is-active">总览</button>
+      <button type="button" data-b-target="events">事件开关</button>
+      <button type="button" data-b-target="channels">通道与通用</button>
+      <button type="button" data-b-target="sound">铃声与音量</button>
+      <button type="button" data-b-target="templates">通知模板</button>
+      <button type="button" data-b-target="export">导入 / 导出</button>
+      <button type="button" data-b-target="logs">诊断日志</button>
+      <div class="b-foot">宿主 JSON · dsh_ding_settings<br>修订 7 · 已保存 ✓</div>
+    </nav>
+
+    <div class="b-main">
+      <div class="b-panel is-active" data-b-panel="overview">
+        <h2>总览</h2>
+        <p class="sub">一页看清当前状态；点下面的入口跳到对应分类。数字为示例值。</p>
+        <div class="b-stats">
+          <div class="b-stat"><b>4 / 4</b><span>事件开关已开</span></div>
+          <div class="b-stat"><b>100</b><span>音量</span></div>
+          <div class="b-stat"><b>默认</b><span>自定义铃声</span></div>
+          <div class="b-stat"><b>5 / 5</b><span>模板为默认文案</span></div>
+        </div>
+        <h3>按分类进入</h3>
+        <ul class="b-links">
+          <li><button type="button" data-b-target="events">事件开关 →</button></li>
+          <li><button type="button" data-b-target="channels">通道与通用 →</button></li>
+          <li><button type="button" data-b-target="sound">铃声与音量 →</button></li>
+          <li><button type="button" data-b-target="templates">通知模板 →</button></li>
+          <li><button type="button" data-b-target="export">导入 / 导出 →</button></li>
+          <li><button type="button" data-b-target="logs">诊断日志 →</button></li>
+        </ul>
+        <div class="b-card"><b>状态提示</b><div class="sub">宿主不可用时这里显示：当前为本机浏览器存储，宿主不可用。恢复后以宿主为准。</div></div>
+      </div>
+
+      <div class="b-panel" data-b-panel="events">
+        <h2>事件开关</h2>
+        <p class="sub">四个事件级总闸，默认全开。关掉 = 该事件不弹窗、不响铃、不发系统通知。通道总闸在「通道与通用」。任务结束没有独立开关。</p>
+        <div class="b-card">
+          <div class="row"><div class="rt"><span class="rl">审批提醒</span><span class="rh">工具等你批准时</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+          <div class="row"><div class="rt"><span class="rl">计划评审</span><span class="rh">计划等你评审时</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+          <div class="row"><div class="rt"><span class="rl">提问</span><span class="rh">问题等你回答时</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+          <div class="row"><div class="rt"><span class="rl">长任务运行中</span><span class="rh">同一会话连续运行超过阈值时提醒一次</span></div><span class="ctl">阈值 <input type="number" min="1" max="120" value="10" style="width:56px"> 分钟（1–120）</span><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+        </div>
+        <p class="sub">长任务阈值默认 10 分钟；改阈值立即按当前累计时长重判。</p>
+      </div>
+
+      <div class="b-panel" data-b-panel="channels">
+        <h2>通道与通用</h2>
+        <p class="sub">原有的通道总闸与通用设置，原样保留。</p>
+        <div class="b-card">
+          <div class="row"><div class="rt"><span class="rl">右下角弹窗</span><span class="rh">任务结束 / 等待回答时，在界面右下角弹出提醒</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+          <div class="row"><div class="rt"><span class="rl">系统通知</span><span class="rh">窗口未聚焦时用系统通知提醒</span></div><span class="muted">权限：已开启</span><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+          <div class="row"><div class="rt"><span class="rl">提示音</span><span class="rh">提醒出现时播放一声轻提示音</span></div><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+          <div class="row"><div class="rt"><span class="rl">弹窗停留时间</span></div><select><option>4 秒</option><option selected>8 秒（默认）</option><option>15 秒</option><option>30 秒</option><option>直到手动关闭</option></select></div>
+          <div class="row"><div class="rt"><span class="rl">系统通知权限</span></div><span class="muted">已开启</span><button class="btn" type="button">开启系统通知</button></div>
+          <div class="row"><div class="rt"><span class="rl">效果预览</span></div><span class="ctl"><button class="btn" type="button">试一下弹窗</button><button class="btn" type="button">试一下系统通知</button></span></div>
+        </div>
+      </div>
+
+      <div class="b-panel" data-b-panel="sound">
+        <h2>铃声与音量</h2>
+        <p class="sub">新增。一套全局自定义铃声，所有提醒都播它。</p>
+        <div class="b-card">
+          <div class="row"><div class="rt"><span class="rl">音量</span><span class="rh">0–100，默认 100；只作用于提示音，0 = 静音</span></div><input type="range" min="0" max="100" value="100"><b>100</b><button class="btn" type="button">试听</button></div>
+          <div class="row"><div class="rt"><span class="rl">自定义铃声</span><span class="rh">.wav · 16-bit PCM · 44.1/48 kHz · 单/双声道 · ≤ 1 MB · ≤ 10 秒</span></div><button class="btn" type="button">选择 WAV 文件…</button><span class="muted">未选择</span><button class="btn" type="button">恢复默认</button></div>
+        </div>
+        <p class="sub">Windows / macOS 桌面端完整；Linux 与远程浏览器仅页面内 WebAudio。试听走真提醒同一条播放链路（只放声，不弹通知）。</p>
+      </div>
+
+      <div class="b-panel" data-b-panel="templates">
+        <h2>通知模板</h2>
+        <p class="sub">按事件类型各一份：标题 + 正文。留空 = 用该事件的默认文案。</p>
+        <div class="b-tabrow" role="tablist">
+          <button type="button" data-b-tmpl="done">任务结束</button>
+          <button type="button" data-b-tmpl="approval" class="is-active">审批提醒</button>
+          <button type="button" data-b-tmpl="plan-review">计划评审</button>
+          <button type="button" data-b-tmpl="question">提问</button>
+          <button type="button" data-b-tmpl="longtask">长任务运行中</button>
+        </div>
+        <div class="b-tmpl is-active" data-b-tmpl-panel="approval">
+          <div class="field"><label>标题模板</label><div class="fin"><input type="text" placeholder="留空 = 用默认文案"></div><span class="cnt">0 / 80</span></div>
+          <div class="field"><label>正文模板</label><div class="fin"><textarea placeholder="留空 = 用默认文案"></textarea></div><span class="cnt">0 / 200</span></div>
+        </div>
+        <div class="b-tmpl" data-b-tmpl-panel="done"><div class="sub">同一套标题 / 正文模板字段（任务结束）。</div></div>
+        <div class="b-tmpl" data-b-tmpl-panel="plan-review"><div class="sub">同一套标题 / 正文模板字段（计划评审）。</div></div>
+        <div class="b-tmpl" data-b-tmpl-panel="question"><div class="sub">同一套标题 / 正文模板字段（提问）。</div></div>
+        <div class="b-tmpl" data-b-tmpl-panel="longtask"><div class="sub">同一套标题 / 正文模板字段（长任务运行中）。</div></div>
+        <div class="b-card"><div class="sub">可用变量：<span class="chip">{sessionTitle}</span><span class="chip">{event}</span><span class="chip">{time}</span><span class="chip">{projectName}</span><span class="chip">{toolName}</span><span class="chip">{duration}</span><span class="chip">{sessionId}</span>（toolName 仅审批，duration 仅长任务）。未知变量保存时标红「未知变量 {name}」。</div><button class="btn" type="button">恢复默认文案</button></div>
+      </div>
+
+      <div class="b-panel" data-b-panel="export">
+        <h2>导入 / 导出</h2>
+        <p class="sub">新增 · 入口只画位置；格式与合并规则待 #10《设置导入导出的格式与合并规则》。</p>
+        <div class="b-card ctl"><button class="btn" type="button">导出设置</button><button class="btn" type="button">导入设置…</button></div>
+      </div>
+
+      <div class="b-panel" data-b-panel="logs">
+        <h2>诊断日志</h2>
+        <div class="b-card">
+          <div class="row"><div class="rt"><span class="rl">诊断日志</span><span class="rh">记录通知点击、提窗与窗口状态日志</span></div><button class="sw" type="button" role="switch" aria-checked="false"><span class="knob"></span></button><button class="btn" type="button">打开日志文件夹</button></div>
+          <div class="row"><div class="rt"><span class="rl">日志保留</span></div><select><option>3 天</option><option selected>7 天（默认）</option><option>14 天</option><option>30 天</option><option>永久保留</option></select></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="statebar"><span>存储：宿主 JSON（dsh_ding_settings）· 修订 7 · 已保存 ✓</span><span>当前是原型示例，数字不是实测</span></div>
+</section>
+<section class="variant" id="variant-C" data-variant="C">
+  <span class="variant-kicker">变体 C · 事件矩阵</span>
+  <h1>任务提醒</h1>
+  <p class="intro">会话任务结束或等待回答时，在界面右下角弹窗提醒。先用一张「事件 × 设置」的大表看全，再往下面找全局的通道、声音和管理。</p>
+  <div class="variant-note"><b>这一版的摆法：</b>表格式总览。五个事件一行一行排开（总开关 / 模板 / 专属设置一屏看全），点「编辑」就地在表下展开模板；下面才是通道、音量、导入导出等全局设置。主结构 = 总表。</div>
+
+  <div class="c-toolbar"><input type="text" placeholder="筛选事件或设置…" aria-label="筛选事件或设置"><span class="sub">5 个事件 · 4 个开关 · 模板 0 / 5 已自定义</span></div>
+  <table class="c-matrix">
+    <thead><tr><th>事件</th><th>总开关</th><th>模板</th><th>专属设置</th></tr></thead>
+    <tbody>
+      <tr><td><span class="evname">任务结束</span> <span class="sub">done</span></td><td><span class="muted">— 无独立开关（走通道总闸）</span></td><td>默认文案 <button class="btn" type="button">编辑</button></td><td class="muted">—</td></tr>
+      <tr class="is-picked"><td><span class="evname">审批提醒</span> <span class="sub">approval</span></td><td><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></td><td>默认文案 <button class="btn" type="button">编辑</button></td><td class="muted">—</td></tr>
+      <tr><td><span class="evname">计划评审</span> <span class="sub">plan-review</span></td><td><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></td><td>默认文案 <button class="btn" type="button">编辑</button></td><td class="muted">—</td></tr>
+      <tr><td><span class="evname">提问</span> <span class="sub">question</span></td><td><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></td><td>默认文案 <button class="btn" type="button">编辑</button></td><td class="muted">—</td></tr>
+      <tr><td><span class="evname">长任务运行中</span> <span class="sub">longtask</span></td><td><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></td><td>默认文案 <button class="btn" type="button">编辑</button></td><td>阈值 <input type="number" min="1" max="120" value="10" style="width:52px"> 分钟</td></tr>
+    </tbody>
+  </table>
+
+  <div class="c-editor">
+    <h3>模板编辑 · 审批提醒 <span class="sub">（点矩阵的「编辑」就地在表下展开这一格）</span></h3>
+    <div class="field"><label>标题模板</label><div class="fin"><input type="text" placeholder="留空 = 用默认文案"></div><span class="cnt">0 / 80</span></div>
+    <div class="field"><label>正文模板</label><div class="fin"><textarea placeholder="留空 = 用默认文案"></textarea></div><span class="cnt">0 / 200</span></div>
+    <div class="sub">可用变量：<span class="chip">{sessionTitle}</span><span class="chip">{event}</span><span class="chip">{time}</span><span class="chip">{projectName}</span><span class="chip">{toolName}</span><span class="chip">{duration}</span><span class="chip">{sessionId}</span>　· 未知变量保存时标红「未知变量 {name}」 · <a href="#">恢复默认文案</a></div>
+  </div>
+
+  <div class="c-grid">
+    <div class="c-card">
+      <h3>通道（原有 · 原样）</h3>
+      <div class="c-line"><span>右下角弹窗</span><span class="sp"></span><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+      <div class="c-line"><span>系统通知</span><span class="sp"></span><span class="muted">权限：已开启</span><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+      <div class="c-line"><span>提示音</span><span class="sp"></span><button class="sw" type="button" role="switch" aria-checked="true"><span class="knob"></span></button></div>
+      <div class="c-line"><span>弹窗停留时间</span><span class="sp"></span><select><option>4 秒</option><option selected>8 秒（默认）</option><option>15 秒</option><option>30 秒</option><option>直到手动关闭</option></select></div>
+      <div class="c-line"><span>效果预览</span><span class="sp"></span><button class="btn" type="button">试一下弹窗</button><button class="btn" type="button">试一下系统通知</button></div>
+    </div>
+
+    <div class="c-card">
+      <h3>铃声与音量（新增）</h3>
+      <div class="c-line"><span>音量</span><span class="sp"></span><input type="range" min="0" max="100" value="100"><b>100</b><button class="btn" type="button">试听</button></div>
+      <div class="c-line"><span>自定义铃声</span><span class="sp"></span><button class="btn" type="button">选择 WAV 文件…</button><span class="muted">未选择</span><button class="btn" type="button">恢复默认</button></div>
+      <div class="sub">.wav · 16-bit PCM · 44.1/48 kHz · 单/双声道 · ≤ 1 MB · ≤ 10 秒</div>
+    </div>
+
+    <div class="c-card">
+      <h3>管理（新增入口）</h3>
+      <div class="c-line"><button class="btn" type="button">导出设置</button><button class="btn" type="button">导入设置…</button><span class="sub">格式待 #10</span></div>
+      <div class="c-line"><span>诊断日志</span><span class="sp"></span><button class="sw" type="button" role="switch" aria-checked="false"><span class="knob"></span></button><button class="btn" type="button">打开日志文件夹</button></div>
+      <div class="c-line"><span>日志保留</span><span class="sp"></span><select><option>3 天</option><option selected>7 天（默认）</option><option>14 天</option><option>30 天</option><option>永久保留</option></select></div>
+    </div>
+
+    <div class="c-card">
+      <h3>存储</h3>
+      <div class="c-line"><span>宿主 JSON · dsh_ding_settings</span><span class="sp"></span><span class="muted">修订 7 · 已保存 ✓</span></div>
+      <div class="sub">宿主不可用时显示：当前为本机浏览器存储，宿主不可用。</div>
+    </div>
+  </div>
+  <div class="statebar"><span>线框 · 灰色块 = 控件位置 · 文字 = 文案示意</span><span>?variant=C</span></div>
+</section>
+</main>
+
+<nav class="proto-switcher" aria-label="原型变体切换">
+  <button type="button" id="proto-prev" aria-label="上一个变体" title="上一个变体（←）">←</button>
+  <span id="proto-label">A · 事件优先手风琴</span>
+  <button type="button" id="proto-next" aria-label="下一个变体" title="下一个变体（→）">→</button>
+</nav>
+
+<script>
+(function () {
+  var order = ['A', 'B', 'C'];
+  var names = { A: '事件优先手风琴', B: '分类侧栏', C: '事件矩阵' };
+  var cur = 'A';
+  function initial() {
+    var q = new URLSearchParams(location.search).get('variant');
+    q = (q || 'A').toUpperCase();
+    return order.indexOf(q) >= 0 ? q : 'A';
+  }
+  function show(v) {
+    cur = v;
+    document.body.setAttribute('data-variant', v);
+    for (var i = 0; i < document.querySelectorAll('.variant').length; i++) {
+      var el = document.querySelectorAll('.variant')[i];
+      if (el.getAttribute('data-variant') === v) el.classList.add('is-current'); else el.classList.remove('is-current');
+    }
+    document.getElementById('proto-label').textContent = v + ' · ' + names[v];
+    try {
+      var u = new URL(location.href);
+      u.searchParams.set('variant', v);
+      history.replaceState(null, '', u.toString());
+    } catch (e) {}
+  }
+  show(initial());
+  document.getElementById('proto-prev').addEventListener('click', function () { show(order[(order.indexOf(cur) + 2) % 3]); });
+  document.getElementById('proto-next').addEventListener('click', function () { show(order[(order.indexOf(cur) + 1) % 3]); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    var t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    e.preventDefault();
+    show(order[(order.indexOf(cur) + (e.key === 'ArrowRight' ? 1 : 2)) % 3]);
+  });
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (t && t.closest) {
+      var sw = t.closest('button.sw');
+      if (sw) sw.setAttribute('aria-checked', sw.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+    }
+  });
+
+  function bpanel(name) {
+    var ps = document.querySelectorAll('.b-panel');
+    for (var i = 0; i < ps.length; i++) ps[i].classList.toggle('is-active', ps[i].getAttribute('data-b-panel') === name);
+    var bs = document.querySelectorAll('[data-b-target]');
+    for (var j = 0; j < bs.length; j++) bs[j].classList.toggle('is-active', bs[j].getAttribute('data-b-target') === name);
+  }
+  var bt = document.querySelectorAll('[data-b-target]');
+  for (var i = 0; i < bt.length; i++) bt[i].addEventListener('click', function (e) { bpanel(e.currentTarget.getAttribute('data-b-target')); });
+  var ip = new URLSearchParams(location.search).get('panel');
+  if (ip) bpanel(ip);
+
+  var tt = document.querySelectorAll('[data-b-tmpl]');
+  for (var k = 0; k < tt.length; k++) tt[k].addEventListener('click', function (e) {
+    var name = e.currentTarget.getAttribute('data-b-tmpl');
+    var ps = document.querySelectorAll('[data-b-tmpl-panel]');
+    for (var m = 0; m < ps.length; m++) ps[m].classList.toggle('is-active', ps[m].getAttribute('data-b-tmpl-panel') === name);
+    for (var n = 0; n < tt.length; n++) tt[n].classList.toggle('is-active', tt[n] === e.currentTarget);
+  });
+
+  var cnt = document.querySelectorAll('[data-count]');
+  for (var c = 0; c < cnt.length; c++) cnt[c].addEventListener('input', function (e) {
+    var el = e.currentTarget;
+    var box = el.closest('.field');
+    if (box) { var cn = box.querySelector('.cnt'); if (cn) cn.textContent = el.value.length + ' / ' + el.getAttribute('data-count'); }
+  });
+})();
+</script>
+</body>
+</html>

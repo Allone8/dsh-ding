@@ -1696,7 +1696,7 @@ test('approval displayReason follows the UI locale and falls back to en', () => 
     globalThis.navigator = previousNavigator
   }
 })
-+test('the settings templates screen has five event tabs, both fields, counters and the variable whitelist', () => {
+test('the settings templates screen has five event tabs, both fields, counters and the variable whitelist', () => {
   storage.delete('dsh-ding.settings.v1')
   const mod = loadBundle()
   const h = makeCtx()
@@ -1855,7 +1855,7 @@ test('the settings overview counts how many event templates are still at the def
   values = collectNodes(renderTree(settings.Component(props))).filter((n) => n.props?.className === 'ding-stat-value').map((n) => n.children.join(''))
   assert.ok(values.includes('4 / 5'), 'one customized template is no longer default')
 })
-+test('projectName falls back to the cwd basename when no workspace title matches', () => {
+test('projectName falls back to the cwd basename when no workspace title matches', () => {
   storage.delete('dsh-ding.settings.v1')
   const mod = loadBundle()
   const h = makeCtx()
@@ -2626,7 +2626,7 @@ test('the toast and sound channel switches still gate long task reminders', () =
     clock.restore()
   }
 })
-+/* ── notification templates (#19) ─────────────────────────────────── */
+/* ── notification templates (#19) ─────────────────────────────────── */
 
 test('the settings defaults include a templates key with five blank event slots', () => {
   storage.delete('dsh-ding.settings.v1')

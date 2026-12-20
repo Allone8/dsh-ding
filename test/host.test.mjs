@@ -1144,7 +1144,7 @@ test('normalizeSettings accepts longtaskThresholdMs only within the 60000-720000
   assert.equal(filled.longtaskThresholdMs, 600000, 'a missing threshold defaults to ten minutes')
   assert.throws(() => host.__internals.normalizeSettings({ ...base, longtask: 1 }), /invalid settings value: longtask/)
 })
-+
+
 test('the settings defaults include templates for the five events, all blank', () => {
   const defaults = host.__internals.DEFAULT_SETTINGS
   assert.deepEqual(defaults.templates, {

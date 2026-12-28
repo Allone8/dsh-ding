@@ -71,7 +71,7 @@ function loadBundle() {
 }
 
 /* ── fake cordis client context ──────────────────────────────────────── */
-function makeCtx({ provideUiSession = true } = {}) {
+function makeCtx({ provideUiSession = true, uiSessionStatusKey = 'uiSession:sessionStatus' } = {}) {
   const registrations = []
   const injected = []
   const services = new Map()
@@ -87,6 +87,7 @@ function makeCtx({ provideUiSession = true } = {}) {
     inject(names, cb) {
       injected.push(names)
       if (!provideUiSession) return
+      if (!names.includes(uiSessionStatusKey)) return
       const inner = Object.create(ctx)
       inner.uiSession = {
         sessionStatus: {
@@ -405,7 +406,18 @@ test('a shell without uiSession still mounts the settings page', () => {
   const h = makeCtx({ provideUiSession: false })
   assert.doesNotThrow(() => mod.apply(h.ctx))
   assert.ok(h.registrations.some(r => r.options.name === 'settings.section'))
-  assert.deepEqual(h.injected[0], ['uiSession', 'uiSession.sessionStatus'])
+  assert.deepEqual(h.injected[0], ['uiSession', 'uiSession:sessionStatus'])
+})
+
+test('a 0.3 shell exposing only the legacy dotted uiSession key still watches status', () => {
+  const mod = loadBundle()
+  const h = makeCtx({ uiSessionStatusKey: 'uiSession.sessionStatus' })
+  mod.apply(h.ctx)
+  const face = h.entry('shell.overlay').options.inject()
+  h.setStatus(new Map([['s1', RUNNING]]))
+  h.setStatus(new Map([['s1', IDLE]]))
+  assert.equal(face.hooks.toasts.getSnapshot().length, 1)
+  assert.equal(face.hooks.toasts.getSnapshot()[0].kind, 'done')
 })
 
 test('native notification tags are short and stable per session', () => {
